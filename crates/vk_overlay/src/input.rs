@@ -53,12 +53,20 @@ pub fn set_surface(kind: SurfaceKind) {
     }
 }
 
-/// Start the background input capture thread once.
+/// Start the background input capture thread, unless it runs already (it ends
+/// when the game drops its last Vulkan instance).
 pub fn ensure_started() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("water-vk-overlay-input".into()).spawn(input_loop);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let thread = std::thread::Builder::new().name("water-vk-overlay-input".into()).spawn(|| {
+        input_loop();
+        STARTED.store(false, Ordering::SeqCst);
     });
+    if thread.is_err() {
+        STARTED.store(false, Ordering::SeqCst);
+    }
 }
 
 // ---- Minimal libdl + X11 + XInput2 ABI -------------------------------------
