@@ -17,6 +17,7 @@ use crate::pads::{Pad, SteamInputPad};
 use crate::pads_shm::{self, PadCalibration};
 use crate::protocol::{Reply, Request};
 use vdf::controller::{Control, LayoutDocument, Output};
+use vdf::steam_input::Response;
 use crate::state::{Bytes, lock};
 use crate::vt::Fp;
 use std::collections::HashMap;
@@ -213,6 +214,8 @@ impl DigitalInput {
 #[derive(Default, Debug)]
 struct Group {
     mode: String,
+    /// Deadzone, curve and axes of the group's analog part.
+    response: Option<Response>,
     inputs: Vec<DigitalInput>,
     /// Analog actions the whole group drives.
     analog: Vec<String>,
@@ -243,7 +246,11 @@ impl Bindings {
             match k.to_ascii_lowercase().as_str() {
                 "group" => {
                     let id = o.str("id").unwrap_or_default().to_string();
-                    let mut g = Group { mode: o.str("mode").unwrap_or_default().to_string(), ..Default::default() };
+                    let mut g = Group {
+                        mode: o.str("mode").unwrap_or_default().to_ascii_lowercase(),
+                        response: Some(Response::of_group(o)),
+                        ..Default::default()
+                    };
                     if let Some(inputs) = o.obj("inputs") {
                         for (name, input) in inputs.iter() {
                             if let Some(input) = input.as_obj() {
@@ -256,7 +263,8 @@ impl Bindings {
                                         b.timed_inputs += 1;
                                         b.timed_inputs
                                     });
-                                    g.inputs.push(DigitalInput { timing_id, name: name.to_string(), bindings: acts });
+                                    let name = name.to_ascii_lowercase();
+                                    g.inputs.push(DigitalInput { timing_id, name, bindings: acts });
                                 }
                             }
                         }
@@ -274,7 +282,11 @@ impl Bindings {
                             g.iter()
                                 .filter_map(|(gid, v)| {
                                     let mut w = v.as_str()?.split_whitespace();
-                                    let source = w.next()?.to_string();
+                                    // Steam calls the left stick just "joystick".
+                                    let source = match w.next()?.to_ascii_lowercase() {
+                                        s if s == "joystick" => "left_joystick".to_string(),
+                                        s => s,
+                                    };
                                     (w.next()?.eq_ignore_ascii_case("active")
                                         && !w.next().is_some_and(|kind| kind.eq_ignore_ascii_case("modeshift")))
                                         .then(|| (source, gid.to_string()))
@@ -350,18 +362,28 @@ fn pressed(p: &Pad, source: &str, mode: &str, input: &str, trigger_edge: u8) -> 
 }
 
 /// (EInputSourceMode, x, y) of a source driving an analog action.
-fn analog_value(p: &Pad, source: &str, mode: &str, cal: &PadCalibration, already_calibrated: bool) -> (i32, f32, f32) {
+fn analog_value(p: &Pad, source: &str, mode: &str, response: Option<&Response>, cal: &PadCalibration, already_calibrated: bool) -> (i32, f32, f32) {
     let (l_dz, r_dz, trig_th) = if already_calibrated {
         (0.0, 0.0, 0.0)
     } else {
         (cal.left_deadzone, cal.right_deadzone, cal.trigger_threshold)
     };
-    let v = |x: i16, y: i16, dz: f32| pads_shm::apply_stick_f32((x as f32 / 32767.0).clamp(-1.0, 1.0), (y as f32 / 32767.0).clamp(-1.0, 1.0), dz);
+    let v = |x: i16, y: i16, dz: f32| {
+        let stick = [x, y].map(|a| (a as f32 / 32767.0).clamp(-1.0, 1.0));
+        match response {
+            Some(response) => response.stick(stick, dz).into(),
+            None => pads_shm::apply_stick_f32(stick[0], stick[1], dz),
+        }
+    };
+    let t = |v: u8| {
+        let v = v as f32 / 255.0;
+        response.map_or_else(|| pads_shm::apply_trigger_f32(v, trig_th), |r| r.trigger(v, trig_th))
+    };
     let (x, y) = match source {
         "left_joystick" => v(p.lx, p.ly, l_dz),
         "right_joystick" => v(p.rx, p.ry, r_dz),
-        "left_trigger" => (pads_shm::apply_trigger_f32(p.lt as f32 / 255.0, trig_th), 0.0),
-        "right_trigger" => (pads_shm::apply_trigger_f32(p.rt as f32 / 255.0, trig_th), 0.0),
+        "left_trigger" => (t(p.lt), 0.0),
+        "right_trigger" => (t(p.rt), 0.0),
         "dpad" => (((p.buttons & RIGHT != 0) as i32 - (p.buttons & LEFT != 0) as i32) as f32, ((p.buttons & UP != 0) as i32 - (p.buttons & DOWN != 0) as i32) as f32),
         _ => (0.0, 0.0),
     };
@@ -930,7 +952,7 @@ extern "C" fn analog_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *
                 .active(&set, &layers)
                 .into_iter()
                 .filter(|(_, g)| g.analog.contains(&name))
-                .map(|(src, g)| analog_value(&pad, src, &g.mode, &cal, calibrated))
+                .map(|(src, g)| analog_value(&pad, src, &g.mode, g.response.as_ref(), &cal, calibrated))
                 .max_by(|a, b| (a.1.abs() + a.2.abs()).total_cmp(&(b.1.abs() + b.2.abs())));
             if let Some((mode, x, y)) = best {
                 b.i32(0, mode).u32(4, x.to_bits()).u32(8, y.to_bits()).u8(12, 1);
@@ -1265,17 +1287,33 @@ mod tests {
         let jump = act.iter().any(|(s, g)| g.inputs.iter().any(|i| i.binds("jump") && pressed(&pad, s, &g.mode, &i.name, 30)));
         let fire = act.iter().any(|(s, g)| g.inputs.iter().any(|i| i.binds("fire") && pressed(&pad, s, &g.mode, &i.name, 30)));
         assert!(jump && fire);
-        let (mode, x, _) = act.iter().find(|(_, g)| g.analog.contains(&"Move".to_string())).map(|(s, g)| analog_value(&pad, s, &g.mode, &cal, false)).unwrap();
+        let (mode, x, _) = act.iter().find(|(_, g)| g.analog.contains(&"Move".to_string())).map(|(s, g)| analog_value(&pad, s, &g.mode, g.response.as_ref(), &cal, false)).unwrap();
         assert_eq!(mode, 6);
         assert!(x > 0.99);
         // Deadzone filters small stick movement on uncalibrated pads, skips double-deadzone on calibrated pads.
         let small = Pad { lx: 4000, ..Default::default() };
-        assert_eq!(analog_value(&small, "left_joystick", "joystick_move", &cal, false).1, 0.0);
-        assert!(analog_value(&small, "left_joystick", "joystick_move", &cal, true).1 > 0.1);
+        assert_eq!(analog_value(&small, "left_joystick", "joystick_move", None, &cal, false).1, 0.0);
+        assert!(analog_value(&small, "left_joystick", "joystick_move", None, &cal, true).1 > 0.1);
         // The layer replaces button_diamond: A now selects.
         let layered = b.active("InGame", &["Aim".to_string()]);
         assert!(layered.iter().any(|(s, g)| *s == "button_diamond" && g.inputs.iter().any(|i| i.binds("select"))));
         assert_eq!(origin("right_trigger", "click"), 129);
+    }
+
+    #[test]
+    fn reads_steams_own_files() {
+        let b = Bindings::parse(r#""controller_mappings" {
+            "group" { "id" "0" "mode" "four_buttons" "inputs" { "button_B" { "activators" { "Full_Press" { "bindings" { "binding" "game_action InGame jump" } } } } } }
+            "group" { "id" "1" "mode" "joystick_move" "gameactions" { "InGame" "Move" } "settings" { "curve_exponent" "3" "deadzone_enable_type" "2" "deadzone_shape" "0" "deadzone_inner_radius" "3277" "deadzone_outer_radius" "29490" } }
+            "preset" { "id" "0" "name" "InGame" "group_source_bindings" { "0" "button_diamond active" "1" "joystick active" } } }"#).unwrap();
+        let pad = Pad { buttons: B, lx: 16384, ..Default::default() };
+        let act = b.active("InGame", &[]);
+        assert!(act.iter().any(|(s, g)| g.inputs.iter().any(|i| pressed(&pad, s, &g.mode, &i.name, 30))));
+        let (source, group) = act.iter().find(|(_, g)| !g.analog.is_empty()).unwrap();
+        assert_eq!(*source, "left_joystick");
+        // The layout's radii and curve, not the calibration's 15%.
+        let (_, x, _) = analog_value(&pad, source, &group.mode, group.response.as_ref(), &PadCalibration::default(), false);
+        assert!((x - 0.25).abs() < 0.01, "{x}");
     }
 
     #[test]

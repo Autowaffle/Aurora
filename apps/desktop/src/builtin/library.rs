@@ -2494,9 +2494,9 @@ impl Library {
         self.backfill_shortcuts(ctx);
         let Some(g) = self.custom.get(i) else { return false };
         // Run Windows programs under Proton and native games directly.
-        match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id, client::app_proton(g.id).as_deref()) {
-            Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
+        match client::spawn_non_steam_game(g.id, &g.name, &g.exe, &g.args, g.steam_app_id, client::app_proton(g.id).as_deref()) {
+            Ok(game) => {
+                std::thread::spawn(move || game.wait());
             }
             Err(e) => {
                 ctx.toast(e);

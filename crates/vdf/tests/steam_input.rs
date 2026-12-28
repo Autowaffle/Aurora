@@ -1,0 +1,328 @@
+use std::sync::Arc;
+use std::time::Duration;
+use vdf::controller::{Control, LayoutDocument, Output};
+use vdf::steam_input::{Engine, Layout, PadInput, PadOutput, Preferences, Touch};
+
+const PREFERENCES: Preferences = Preferences { left_deadzone: 0.15, right_deadzone: 0.15, trigger_threshold: 0.10 };
+const A: u16 = 0x1000;
+const B: u16 = 0x2000;
+const X: u16 = 0x4000;
+const Y: u16 = 0x8000;
+const LB: u16 = 0x0100;
+
+/// Written the way Steam writes its files: `joystick` for the left stick,
+/// `button_B` in capitals, empty names, full pulls on the triggers, a right
+/// stick without an output that only steers sideways, and an inactive group.
+const STICKS: &str = r#"
+"controller_mappings" { "version" "3" "controller_type" "controller_xboxone"
+  "group" { "id" "0" "mode" "four_buttons" "name" "" "inputs" {
+    "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A, , " } } } "disabled_activators" { } }
+    "button_B" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button B, , " } } } "disabled_activators" { } }
+  } }
+  "group" { "id" "3" "mode" "joystick_move" "inputs" {
+    "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button JOYSTICK_LEFT, , " } "settings" { "haptic_intensity" "2" } } } }
+  } "settings" { "curve_exponent" "3" "edge_binding_radius" "24995" "deadzone_inner_radius" "3277" "deadzone_outer_radius" "29490" "deadzone_shape" "0" "deadzone_enable_type" "2" "deadzone_adv_settings" "1" } }
+  "group" { "id" "4" "mode" "trigger" "inputs" {
+    "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button TRIGGER_LEFT, , " } } } }
+  } "settings" { "output_trigger" "1" } }
+  "group" { "id" "8" "mode" "joystick_move" "settings" { "curve_exponent" "3" "deadzone_inner_radius" "3277" "deadzone_outer_radius" "29490" "deadzone_shape" "0" "deadzone_enable_type" "2" "output_axis" "1" } }
+  "group" { "id" "9" "mode" "joystick_mouse" "settings" { "output_joystick" "2" } }
+  "group" { "id" "7" "mode" "switches" "inputs" {
+    "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button select, , " } } } }
+    "left_bumper" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button shoulder_left, , " } } } }
+  } }
+  "preset" { "id" "0" "name" "Default" "group_source_bindings" {
+    "7" "switch active" "0" "button_diamond active" "3" "joystick active" "4" "left_trigger active" "8" "right_joystick active" "9" "right_joystick inactive" } }
+}"#;
+
+struct Rig {
+    engine: Engine,
+    now: Duration,
+}
+
+impl Rig {
+    fn new(text: &str) -> Self {
+        Self { engine: Engine::new(Arc::new(Layout::compile(&LayoutDocument::parse(text).unwrap()))), now: Duration::from_secs(1) }
+    }
+
+    /// Hold `pad` for `ms` and return the last output.
+    fn hold(&mut self, pad: PadInput, ms: u64) -> PadOutput {
+        self.collect(pad, ms).pop().unwrap()
+    }
+
+    fn collect(&mut self, pad: PadInput, ms: u64) -> Vec<PadOutput> {
+        (0..ms.div_ceil(2).max(1)).map(|_| {
+            self.now += Duration::from_millis(2);
+            self.engine.step(&pad, &PREFERENCES, self.now)
+        }).collect()
+    }
+
+    fn press(&mut self, buttons: u16, ms: u64) -> PadOutput {
+        self.hold(PadInput { buttons, ..Default::default() }, ms)
+    }
+}
+
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.002, "{a} is not {b}");
+}
+
+fn left(x: f32, y: f32) -> PadInput {
+    PadInput { left: [x, y], ..Default::default() }
+}
+
+/// A layout with one group for the face buttons.
+fn buttons(inputs: &str) -> String {
+    format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "four_buttons" "inputs" {{ {inputs} }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "button_diamond active" }} }} }}"#)
+}
+
+fn stick(settings: &str) -> String {
+    format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "joystick_move" "settings" {{ {settings} }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "joystick active" }} }} }}"#)
+}
+
+#[test]
+fn applies_a_steam_stick_layout_exactly() {
+    let mut rig = Rig::new(STICKS);
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    // Inside the inner radius (10%), on both axes.
+    assert_eq!(rig.hold(left(0.09, -0.09), 2).left, [0.0, 0.0]);
+    // Halfway between the radii, on the Wide curve.
+    near(rig.hold(left(0.5, 0.0), 2).left[0], 0.25);
+    // Cross deadzone: each axis has its own.
+    let out = rig.hold(left(0.5, 0.05), 2).left;
+    near(out[0], 0.25);
+    assert_eq!(out[1], 0.0);
+    // Full output from the outer radius (90%) on.
+    near(rig.hold(left(-0.91, 0.0), 2).left[0], -1.0);
+    assert!(rig.hold(left(-0.8, 0.0), 2).left[0] > -1.0);
+    // The right stick stays the right stick, and only goes sideways.
+    let out = rig.hold(PadInput { right: [0.5, 1.0], ..Default::default() }, 2);
+    near(out.right[0], 0.25);
+    assert_eq!((out.right[1], out.left), (0.0, [0.0, 0.0]));
+}
+
+#[test]
+fn reads_steams_names_for_buttons() {
+    let mut rig = Rig::new(STICKS);
+    assert_eq!(rig.press(A | B, 4).buttons, A | B);
+    assert_eq!(rig.press(LB | 0x20 | 0x40, 4).buttons, LB | 0x20 | 0x40);
+    // Not bound in this layout, so silent, as in Steam.
+    assert_eq!(rig.press(X, 4).buttons, 0);
+}
+
+#[test]
+fn full_pull_does_not_cut_an_analog_trigger_short() {
+    let mut rig = Rig::new(STICKS);
+    let out = rig.hold(PadInput { triggers: [0.95, 0.8], ..Default::default() }, 4);
+    near(out.triggers[0], 0.95);
+    assert_eq!(out.triggers[1], 0.0);
+}
+
+#[test]
+fn deadzone_source_and_shape() {
+    // Off means raw, "controller preference" means the calibration of the controller.
+    near(Rig::new(&stick(r#""deadzone_enable_type" "0" "deadzone_inner_radius" "9000""#)).hold(left(0.05, 0.0), 2).left[0], 0.05);
+    assert_eq!(Rig::new(&stick(r#""deadzone_enable_type" "1""#)).hold(left(0.14, 0.0), 2).left[0], 0.0);
+    near(Rig::new(&stick("")).hold(left(0.575, 0.0), 2).left[0], 0.5);
+    // Old files have radii and no source.
+    assert_eq!(Rig::new(&stick(r#""deadzone_inner_radius" "9830""#)).hold(left(0.29, 0.0), 2).left[0], 0.0);
+
+    let circle = r#""deadzone_enable_type" "2" "deadzone_shape" "1" "deadzone_inner_radius" "6553""#;
+    let out = Rig::new(&stick(circle)).hold(left(0.6, 0.05), 2).left;
+    assert!(out[1] > 0.0, "a circle keeps small offsets once outside");
+    let square = r#""deadzone_enable_type" "2" "deadzone_shape" "2""#;
+    let out = Rig::new(&stick(square)).hold(left(0.7071, 0.7071), 2).left;
+    near(out[0], 1.0);
+    near(out[1], 1.0);
+}
+
+#[test]
+fn curves_anti_deadzone_scale_and_inversion() {
+    let raw = r#""deadzone_enable_type" "0""#;
+    let at_half = |settings: &str| Rig::new(&stick(&format!("{raw} {settings}"))).hold(left(0.5, 0.0), 2).left[0];
+    near(at_half(r#""curve_exponent" "0""#), 0.5);
+    assert!(at_half(r#""curve_exponent" "1""#) > 0.5);
+    assert!(at_half(r#""curve_exponent" "2""#) < 0.5);
+    assert!(at_half(r#""curve_exponent" "4""#) < at_half(r#""curve_exponent" "3""#));
+    near(at_half(r#""curve_exponent" "5" "custom_curve_exponent" "300""#), 0.125);
+    near(at_half(r#""anti_deadzone" "6553""#), 0.6);
+    near(at_half(r#""sensitivity_horiz_scale" "50" "invert_x" "1""#), -0.25);
+    // Per axis a curve bends the direction, circular keeps it.
+    let angle = |style: &str| {
+        let [x, y] = Rig::new(&stick(&format!(r#"{raw} "curve_exponent" "3" "acceleration_axis_style" "{style}""#))).hold(left(0.6, 0.3), 2).left;
+        y / x
+    };
+    near(angle("0"), 0.25);
+    near(angle("1"), 0.5);
+}
+
+#[test]
+fn without_a_layout_the_pad_is_itself() {
+    let mut rig = Rig::new(r#""controller_mappings" { "version" "3" }"#);
+    let pad = PadInput { buttons: 0xf3ff, left: [1.0, 0.0], right: [0.0, -1.0], triggers: [1.0, 0.05], ..Default::default() };
+    let out = rig.hold(pad, 4);
+    assert_eq!((out.buttons, out.left, out.right, out.triggers), (0xf3ff, [1.0, 0.0], [0.0, -1.0], [1.0, 0.0]));
+    assert!(!rig.engine.layout().uses_keyboard_or_mouse());
+}
+
+#[test]
+fn water_bindings_go_on_top() {
+    let mut doc = LayoutDocument::parse(STICKS).unwrap();
+    doc.set_binding(Control::A, &Output::Pad(Control::B));
+    doc.set_binding(Control::RightStick, &Output::Pad(Control::LeftStick));
+    doc.set_binding(Control::LT, &Output::Key(0x20));
+    let mut rig = Rig::new(&doc.write());
+    assert_eq!(rig.press(A, 4).buttons, B);
+    // Moved to the other stick with the response from the layout.
+    near(rig.hold(PadInput { right: [0.5, 0.0], ..Default::default() }, 2).left[0], 0.25);
+    let out = rig.hold(PadInput { triggers: [1.0, 0.0], ..Default::default() }, 4);
+    assert_eq!((out.triggers[0], out.keys.contains(&0x20)), (0.0, true));
+}
+
+#[test]
+fn long_and_double_press_hold_back_the_full_press() {
+    let text = buttons(r#""button_a" { "activators" {
+        "Full_Press" { "bindings" { "binding" "xinput_button A" } }
+        "Long_Press" { "bindings" { "binding" "xinput_button B" } "settings" { "long_press_time" "400" } }
+        "Double_Press" { "bindings" { "binding" "xinput_button Y" } "settings" { "double_tap_time" "200" } } } }"#);
+    let mut rig = Rig::new(&text);
+    // Held: nothing until the long press, which then replaces the full press.
+    assert!(rig.collect(PadInput { buttons: A, ..Default::default() }, 390).iter().all(|o| o.buttons == 0));
+    assert_eq!(rig.press(A, 20).buttons, B);
+    assert!(rig.collect(PadInput::default(), 600).iter().all(|o| o.buttons & A == 0));
+    // A tap counts once no second one can follow.
+    rig.press(A, 50);
+    assert_eq!(rig.press(0, 100).buttons, 0);
+    assert!(rig.collect(PadInput::default(), 100).iter().any(|o| o.buttons == A));
+    assert_eq!(rig.press(0, 200).buttons, 0);
+    // Two taps.
+    rig.press(A, 50);
+    rig.press(0, 50);
+    assert_eq!(rig.press(A, 50).buttons, Y);
+    assert!(rig.collect(PadInput::default(), 600).iter().all(|o| o.buttons & A == 0));
+}
+
+#[test]
+fn toggle_turbo_and_delays() {
+    let one = |settings: &str| buttons(&format!(r#""button_a" {{ "activators" {{ "Full_Press" {{ "bindings" {{ "binding" "key_press LEFT_SHIFT" }} "settings" {{ {settings} }} }} }} }}"#));
+    let mut rig = Rig::new(&one(r#""toggle" "1""#));
+    assert!(rig.engine.layout().uses_keyboard_or_mouse());
+    rig.press(A, 20);
+    assert!(rig.press(0, 500).keys.contains(&0x10));
+    rig.press(A, 20);
+    assert!(rig.press(0, 20).keys.is_empty());
+
+    let mut rig = Rig::new(&one(r#""hold_repeats" "1" "repeat_rate" "100""#));
+    let out = rig.collect(PadInput { buttons: A, ..Default::default() }, 1000);
+    let presses = out.windows(2).filter(|w| w[0].keys.is_empty() && !w[1].keys.is_empty()).count();
+    assert!((8..=10).contains(&presses), "{presses}");
+
+    let mut rig = Rig::new(&one(r#""delay_start" "100" "delay_end" "100""#));
+    assert!(rig.press(A, 90).keys.is_empty());
+    assert!(!rig.press(A, 20).keys.is_empty());
+    assert!(!rig.press(0, 90).keys.is_empty());
+    assert!(rig.press(0, 20).keys.is_empty());
+}
+
+const SETS: &str = r#""controller_mappings" {
+  "actions" { "Default" { } "Second" { } } "action_layers" { "Layer" { "parent_set_name" "Default" } }
+  "group" { "id" "0" "mode" "four_buttons" "inputs" {
+    "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A" } } } }
+    "button_b" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button B" } } } }
+    "button_x" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action hold_layer 3 0 0" } } } }
+    "button_y" { "activators" { "Start_Press" { "bindings" { "binding" "controller_action CHANGE_PRESET 2 1 1" } } } } } }
+  "group" { "id" "1" "mode" "four_buttons" "inputs" {
+    "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button X" } } } }
+    "button_y" { "activators" { "Start_Press" { "bindings" { "binding" "controller_action CHANGE_PRESET 1 1 1" } } } } } }
+  "group" { "id" "2" "mode" "four_buttons" "inputs" {
+    "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button Y" } } } } } }
+  "group" { "id" "3" "mode" "switches" "inputs" {
+    "left_bumper" { "activators" { "Full_Press" { "bindings" { "binding" "mode_shift right_joystick 5" } } } } } }
+  "group" { "id" "4" "mode" "joystick_move" }
+  "group" { "id" "5" "mode" "dpad" "inputs" {
+    "dpad_north" { "activators" { "Full_Press" { "bindings" { "binding" "key_press W" } } } }
+    "dpad_east" { "activators" { "Full_Press" { "bindings" { "binding" "key_press D" } } } } } }
+  "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "button_diamond active" "3" "switch active" "4" "right_joystick active" "5" "right_joystick active modeshift" } }
+  "preset" { "id" "1" "name" "Second" "group_source_bindings" { "1" "button_diamond active" } }
+  "preset" { "id" "2" "name" "Layer" "group_source_bindings" { "2" "button_diamond active" } }
+}"#;
+
+#[test]
+fn action_sets_and_layers() {
+    let mut rig = Rig::new(SETS);
+    assert_eq!(rig.engine.layout().unsupported().collect::<Vec<_>>(), Vec::<&str>::new());
+    assert_eq!(rig.press(A, 4).buttons, A);
+    rig.press(0, 50);
+    // The layer changes A and leaves B alone.
+    rig.press(X, 10);
+    assert_eq!(rig.press(X | A | B, 10).buttons, Y | B);
+    // The press that began on the layer keeps it until it ends.
+    assert_eq!(rig.press(A, 10).buttons, Y);
+    rig.press(0, 50);
+    assert_eq!(rig.press(A, 10).buttons, A);
+    rig.press(0, 50);
+    // Holding the button that switches sets doesn't switch back and forth.
+    rig.press(Y, 200);
+    assert_eq!(rig.press(Y | A, 10).buttons, X);
+    rig.press(0, 50);
+    rig.press(Y, 50);
+    rig.press(0, 50);
+    assert_eq!(rig.press(A, 10).buttons, A);
+}
+
+#[test]
+fn mode_shift_swaps_a_stick_for_keys() {
+    let mut rig = Rig::new(SETS);
+    let push = |buttons, right| PadInput { buttons, right, ..Default::default() };
+    near(rig.hold(push(0, [1.0, 0.0]), 4).right[0], 1.0);
+    let out = rig.hold(push(LB, [1.0, 0.0]), 10);
+    assert_eq!((out.right, out.keys), ([0.0; 2], [b'D'.into()].into()));
+    assert_eq!(rig.hold(push(LB, [0.7, 0.7]), 10).keys, [b'D'.into(), b'W'.into()].into());
+    let out = rig.hold(push(0, [1.0, 0.0]), 10);
+    assert_eq!((out.right[0], out.keys.len()), (1.0, 0));
+}
+
+#[test]
+fn chords_need_their_partner() {
+    // Bit 3 of the mask is the left bumper.
+    let mut rig = Rig::new(&buttons(r#""button_a" { "activators" {
+        "Full_Press" { "bindings" { "binding" "xinput_button A" } }
+        "chord" { "bindings" { "binding" "xinput_button Y" } "settings" { "gyro_ratchet_button_mask" "8" } } } }"#));
+    assert_eq!(rig.press(A, 4).buttons, A);
+    rig.press(0, 50);
+    assert_eq!(rig.press(A | LB, 4).buttons, Y);
+}
+
+#[test]
+fn mouse_from_sticks_gyro_and_trackpads() {
+    let text = r#""controller_mappings" {
+        "group" { "id" "0" "mode" "joystick_mouse" "settings" { "deadzone_enable_type" "0" } }
+        "group" { "id" "1" "mode" "absolute_mouse" }
+        "group" { "id" "2" "mode" "gyro_to_mouse" "settings" { "gyro_ratchet_button_mask" "8" } }
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "right_joystick active" "1" "center_trackpad active" "2" "gyro active" } } }"#;
+    let mut rig = Rig::new(text);
+    let total = |out: Vec<PadOutput>| out.iter().fold([0.0, 0.0], |t, o| [t[0] + o.motion[0], t[1] + o.motion[1]]);
+    rig.press(0, 2);
+    let [x, y] = total(rig.collect(PadInput { right: [1.0, 0.5], ..Default::default() }, 100));
+    assert!(x > 100.0 && y < 0.0, "{x} {y}");
+    let gyro = |buttons| PadInput { buttons, gyro: Some([0.0, -1.0, 0.0]), ..Default::default() };
+    assert_eq!(total(rig.collect(gyro(0), 100)), [0.0, 0.0]);
+    assert!(total(rig.collect(gyro(LB), 100))[0] > 20.0);
+    let finger = |x| PadInput { touch: [Touch { down: true, x, y: 0.5, ..Default::default() }, Touch::default()], ..Default::default() };
+    // Landing on the pad doesn't move the pointer, sliding does.
+    assert_eq!(total(rig.collect(finger(0.2), 20)), [0.0, 0.0]);
+    assert!(total(rig.collect(finger(0.4), 20))[0] > 100.0);
+}
+
+#[test]
+fn names_what_it_cannot_do() {
+    let text = r#""controller_mappings" {
+        "group" { "id" "0" "mode" "radial_menu" }
+        "group" { "id" "1" "mode" "flickstick" }
+        "group" { "id" "2" "mode" "switches" "inputs" { "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action SCREENSHOT" } } } } } }
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "left_trackpad active" "1" "right_joystick inactive" "2" "switch active" } } }"#;
+    let layout = Layout::compile(&LayoutDocument::parse(text).unwrap());
+    // The inactive flick stick isn't missed.
+    assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action SCREENSHOT\"", "mode \"radial_menu\" on the left trackpad"]);
+}

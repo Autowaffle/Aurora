@@ -26,6 +26,8 @@ enum BindingsTab {
 
 #[derive(Default)]
 pub struct ControllerPage {
+    /// Steam's settings per connected controller, and when they were read.
+    steam_status: Option<(std::time::Instant, Vec<(String, client::steam_controls::SteamControllerStatus)>)>,
     selected_controller: Option<String>,
     selected_app: Option<AppId>,
     inspected_app: Option<AppId>,
@@ -137,6 +139,9 @@ impl ControllerPage {
         ui.add_space(12.0);
         steam_input_families_ui(ui, t, &mut cfg);
         ui.add_space(12.0);
+        if self.steam_controls_ui(ui, t, &snapshot, &mut cfg) {
+            ui.add_space(12.0);
+        }
         calibration_ui(ui, t, &mut cfg.calibration);
 
         if cfg != before {
@@ -145,6 +150,53 @@ impl ControllerPage {
 
         ui.add_space(12.0);
         self.bindings_inspector_ui(ui, t, ctx);
+    }
+
+    /// What Water takes over from the installed Steam. False without anything to show.
+    fn steam_controls_ui(&mut self, ui: &mut Ui, t: &Theme, snapshot: &client::DetectionSnapshot, cfg: &mut client::ControllerSettings) -> bool {
+        // Steam's files don't change while someone looks at this page.
+        if self.steam_status.as_ref().is_none_or(|(read, _)| read.elapsed() > Duration::from_secs(5)) {
+            let mut seen = std::collections::BTreeSet::new();
+            let status = snapshot
+                .controllers
+                .iter()
+                .filter(|c| seen.insert((c.vendor_id, c.product_id)))
+                .filter_map(|c| Some((c.name.clone(), client::steam_controls::status(c.vendor_id, c.product_id, c.family)?)))
+                .collect();
+            self.steam_status = Some((std::time::Instant::now(), status));
+        }
+        let Some((_, status)) = self.steam_status.as_ref().filter(|(_, s)| !s.is_empty()) else { return false };
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(w::text_semibold(t!("From your Steam install"), 16.0, t.text));
+            ui.add_space(8.0);
+            switch(
+                ui,
+                t,
+                t!("Use Steam's controller settings"),
+                t!("Layouts, response curves, deadzones and vibration from Steam apply to your games. A layout you pick in Water comes first."),
+                &mut cfg.steam_import,
+            );
+            for (name, s) in status.iter().filter(|_| cfg.steam_import) {
+                let percent = |v: Option<f32>, own: f32| format!("{:.1}%", v.unwrap_or(own) * 100.0);
+                let mut parts = vec![
+                    t!("Left deadzone {n}", n = percent(s.calibration.left_deadzone, cfg.calibration.left_deadzone)),
+                    t!("Right deadzone {n}", n = percent(s.calibration.right_deadzone, cfg.calibration.right_deadzone)),
+                ];
+                match s.calibration.rumble {
+                    Some(true) => parts.push(t!("Vibration on").to_string()),
+                    Some(false) => parts.push(t!("Vibration off").to_string()),
+                    None => {}
+                }
+                if s.layouts > 0 {
+                    parts.push(t!("Game layouts: {n}", n = s.layouts));
+                }
+                ui.add_space(6.0);
+                ui.label(w::text_medium(name, 13.5, t.text));
+                ui.add(egui::Label::new(w::text(parts.join(" · "), 12.0, t.text_dim)).wrap());
+            }
+        });
+        true
     }
 
     fn detected_controllers_ui(

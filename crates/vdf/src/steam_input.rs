@@ -1,0 +1,1484 @@
+//! Runs a Steam Input layout: physical controller state in, gamepad, keyboard
+//! and mouse state out.
+//!
+//! The layout is compiled once ([`Layout`]) and stepped at the poll rate
+//! ([`Engine`]). Nothing here touches a device, so the behaviour is testable
+//! without a controller.
+use crate::Obj;
+use crate::controller::{Control, LayoutDocument, Output};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+const FULL_SCALE: f32 = 32767.0;
+/// How long a one-shot activator (tap, start press, release) holds its output.
+/// Long enough for a game polling at 30 Hz to see it.
+const PULSE: Duration = Duration::from_millis(40);
+const TRIGGER_FULL_PULL: f32 = 0.9;
+const TRIGGER_SOFT_PULL: f32 = 10000.0 / FULL_SCALE;
+const STICK_EDGE: f32 = 25000.0 / FULL_SCALE;
+const DIRECTION_DEADZONE: f32 = 10000.0 / FULL_SCALE;
+/// Mouse speed of a fully deflected stick at 100% sensitivity, in pixels per second.
+const STICK_MOUSE_SPEED: f32 = 1500.0;
+/// Pixels per radian of controller rotation at 100% sensitivity.
+const GYRO_MOUSE_SPEED: f32 = 300.0;
+/// Rotation speed (rad/s) that pushes a gyro-driven stick to its edge.
+const GYRO_STICK_FULL: f32 = 5.0;
+/// Pixels for a swipe across a whole trackpad at 100% sensitivity.
+const PAD_MOUSE_SPEED: f32 = 1200.0;
+const CHANGE_PRESET_PREVIOUS: usize = 32765;
+const CHANGE_PRESET_NEXT: usize = 32766;
+
+// ------------------------------------------------------------------ in and out
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Touch {
+    pub down: bool,
+    pub click: bool,
+    /// `0.0..=1.0`, from the top left.
+    pub x: f32,
+    pub y: f32,
+}
+
+/// One uncalibrated reading of the physical controller.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PadInput {
+    /// XInput button bits.
+    pub buttons: u16,
+    /// Bits 0..4: R4, L4, R5, L5.
+    pub paddles: u8,
+    pub capture: bool,
+    /// `-1.0..=1.0`, +Y up.
+    pub left: [f32; 2],
+    pub right: [f32; 2],
+    pub triggers: [f32; 2],
+    /// Pitch, yaw, roll in rad/s.
+    pub gyro: Option<[f32; 3]>,
+    pub touch: [Touch; 2],
+    /// `touch` is a left and a right pad rather than one pad in the middle.
+    pub two_trackpads: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PadOutput {
+    pub buttons: u16,
+    pub left: [f32; 2],
+    pub right: [f32; 2],
+    pub triggers: [f32; 2],
+    /// Held Windows virtual-key codes.
+    pub keys: BTreeSet<u16>,
+    /// Held mouse buttons, 1 to 5.
+    pub mouse_buttons: BTreeSet<u8>,
+    /// Wheel notches in this step, up is positive.
+    pub wheel: i32,
+    /// Mouse movement in this step, in pixels, +Y down.
+    pub motion: [f32; 2],
+}
+
+/// The controller's own calibration, which layouts refer to as "controller preference".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Preferences {
+    pub left_deadzone: f32,
+    pub right_deadzone: f32,
+    pub trigger_threshold: f32,
+}
+
+// ------------------------------------------------------------------ analog response
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadzoneSource {
+    Off,
+    Preference,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Each axis on its own.
+    Cross,
+    Circle,
+    /// Cross inside, and the round stick stretched to a square outside.
+    Square,
+}
+
+/// How a stick or trigger turns into output: deadzones, curve, scale and axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Response {
+    source: DeadzoneSource,
+    shape: Shape,
+    inner: f32,
+    outer: f32,
+    exponent: f32,
+    /// The curve follows the distance from the centre instead of each axis.
+    circular: bool,
+    anti_deadzone: f32,
+    anti_deadzone_buffer: f32,
+    scale: [f32; 2],
+    axes: [bool; 2],
+    rotation: f32,
+}
+
+/// Exponent of each response curve. Steam names them without publishing
+/// numbers, so these are the values other Steam Input readers settled on:
+/// Linear, Aggressive, Relaxed, Wide, Extra Wide.
+const CURVES: [f32; 5] = [1.0, 0.5, 1.5, 2.0, 2.5];
+const CUSTOM_CURVE: usize = 5;
+
+fn curve_exponent(settings: &Settings) -> f32 {
+    match settings.number("curve_exponent") {
+        Some(n) if n == CUSTOM_CURVE as f32 => settings
+            .number("custom_curve_exponent")
+            .map_or(1.0, |v| (v / 100.0).clamp(0.1, 10.0)),
+        Some(n) if n >= 0.0 => CURVES.get(n as usize).copied().unwrap_or(1.0),
+        _ => 1.0,
+    }
+}
+
+/// Stretch `inner..outer` to `0..1`.
+fn remap(value: f32, inner: f32, outer: f32) -> f32 {
+    if value <= inner { 0.0 } else { ((value - inner) / (outer - inner).max(0.001)).min(1.0) }
+}
+
+impl Response {
+    fn from_settings(settings: &Settings) -> Self {
+        let radius = |key, default: f32| settings.number(key).map_or(default, |v| (v / FULL_SCALE).clamp(0.0, 1.0));
+        let has_radii = ["deadzone_inner_radius", "deadzone_outer_radius", "deadzone"].iter().any(|k| settings.text(k).is_some());
+        let scale = |key, invert| {
+            let percent = settings.number(key).unwrap_or(100.0).clamp(0.0, 1000.0) / 100.0;
+            if settings.flag(invert) { -percent } else { percent }
+        };
+        let axes = match settings.number("output_axis") {
+            Some(0.0) => [false, true],
+            Some(1.0) => [true, false],
+            _ => [true, true],
+        };
+        Self {
+            source: match settings.number("deadzone_enable_type") {
+                Some(0.0) => DeadzoneSource::Off,
+                Some(1.0) => DeadzoneSource::Preference,
+                Some(2.0) => DeadzoneSource::Custom,
+                // Layouts from before the option existed always used their radii.
+                _ if has_radii => DeadzoneSource::Custom,
+                _ => DeadzoneSource::Preference,
+            },
+            shape: match settings.number("deadzone_shape") {
+                Some(0.0) => Shape::Cross,
+                Some(2.0) => Shape::Square,
+                _ => Shape::Circle,
+            },
+            inner: radius("deadzone_inner_radius", radius("deadzone", 0.0)),
+            outer: radius("deadzone_outer_radius", 1.0),
+            exponent: curve_exponent(settings),
+            circular: settings.number("acceleration_axis_style") == Some(1.0),
+            anti_deadzone: radius("anti_deadzone", 0.0),
+            anti_deadzone_buffer: radius("anti_deadzone_buffer", 0.0),
+            scale: [scale("sensitivity_horiz_scale", "invert_x"), scale("sensitivity_vert_scale", "invert_y")],
+            axes,
+            rotation: settings.number("rotation").unwrap_or(0.0).to_radians(),
+        }
+    }
+
+    fn radii(&self, preference: f32) -> (f32, f32) {
+        match self.source {
+            DeadzoneSource::Off => (0.0, 1.0),
+            DeadzoneSource::Preference => (preference, 1.0),
+            DeadzoneSource::Custom => (self.inner, self.outer.max(self.inner)),
+        }
+    }
+
+    pub fn stick(&self, [x, y]: [f32; 2], preference: f32) -> [f32; 2] {
+        let (sin, cos) = self.rotation.sin_cos();
+        let v = [x * cos + y * sin, y * cos - x * sin];
+        let (inner, outer) = self.radii(preference);
+        let shape = if self.source == DeadzoneSource::Custom { self.shape } else { Shape::Circle };
+        let mut v = if shape == Shape::Circle {
+            let distance = v[0].hypot(v[1]);
+            let length = remap(distance, inner, outer);
+            if length == 0.0 { return [0.0; 2] }
+            v.map(|a| a / distance * length)
+        } else {
+            v.map(|a| remap(a.abs(), inner, outer).copysign(a))
+        };
+        if shape == Shape::Square {
+            let (distance, longest) = (v[0].hypot(v[1]), v[0].abs().max(v[1].abs()));
+            if longest > 0.0 {
+                v = v.map(|a| (a * distance / longest).clamp(-1.0, 1.0));
+            }
+        }
+        if self.circular {
+            let distance = v[0].hypot(v[1]);
+            if distance > 0.0 {
+                v = v.map(|a| a / distance * distance.min(1.0).powf(self.exponent));
+            }
+        } else {
+            v = v.map(|a| a.abs().powf(self.exponent).copysign(a));
+        }
+        let distance = v[0].hypot(v[1]);
+        if self.anti_deadzone > 0.0 && distance > self.anti_deadzone_buffer {
+            let lifted = self.anti_deadzone + distance.min(1.0) * (1.0 - self.anti_deadzone);
+            v = v.map(|a| a / distance * lifted);
+        }
+        std::array::from_fn(|i| if self.axes[i] { (v[i] * self.scale[i]).clamp(-1.0, 1.0) } else { 0.0 })
+    }
+
+    pub fn trigger(&self, value: f32, preference: f32) -> f32 {
+        let (inner, outer) = self.radii(preference);
+        remap(value.clamp(0.0, 1.0), inner, outer).powf(self.exponent)
+    }
+
+    /// The stick response of a Steam group, for readers that only want the analog part.
+    pub fn of_group(group: &Obj) -> Self {
+        Self::from_settings(&Settings::of(group))
+    }
+
+    /// Whether the group leaves the deadzone to the controller's own calibration.
+    pub fn uses_preference(&self) -> bool {
+        self.source == DeadzoneSource::Preference
+    }
+}
+
+// ------------------------------------------------------------------ names
+
+macro_rules! names {
+    ($name:ident { $($id:ident => $first:literal $(| $more:literal)*),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        enum $name { $($id),+ }
+        impl $name {
+            fn parse(text: &str) -> Option<Self> {
+                match text.to_ascii_lowercase().as_str() { $($first $(| $more)* => Some(Self::$id),)+ _ => None }
+            }
+        }
+    };
+}
+
+names!(Source {
+    Diamond => "button_diamond",
+    Dpad => "dpad",
+    Switch => "switch" | "switches",
+    LeftStick => "joystick" | "left_joystick",
+    RightStick => "right_joystick",
+    LeftTrigger => "left_trigger",
+    RightTrigger => "right_trigger",
+    LeftPad => "left_trackpad",
+    RightPad => "right_trackpad",
+    CenterPad => "center_trackpad",
+    Gyro => "gyro",
+});
+
+names!(Input {
+    A => "button_a",
+    B => "button_b",
+    X => "button_x",
+    Y => "button_y",
+    North => "dpad_north",
+    South => "dpad_south",
+    East => "dpad_east",
+    West => "dpad_west",
+    Click => "click",
+    Edge => "edge",
+    Touch => "touch",
+    LeftBumper => "left_bumper",
+    RightBumper => "right_bumper",
+    Start => "button_escape",
+    Back => "button_menu",
+    BackLeft => "button_back_left",
+    BackRight => "button_back_right",
+    BackLeft2 => "button_back_left2",
+    BackRight2 => "button_back_right2",
+    BackLeftUpper => "button_back_left_upper",
+    BackRightUpper => "button_back_right_upper",
+    Capture => "button_capture",
+});
+
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Diamond => "the face buttons",
+            Self::Dpad => "the d-pad",
+            Self::Switch => "the menu buttons and bumpers",
+            Self::LeftStick => "the left stick",
+            Self::RightStick => "the right stick",
+            Self::LeftTrigger => "the left trigger",
+            Self::RightTrigger => "the right trigger",
+            Self::LeftPad => "the left trackpad",
+            Self::RightPad => "the right trackpad",
+            Self::CenterPad => "the trackpad",
+            Self::Gyro => "the gyro",
+        }
+    }
+
+    fn trigger_side(self) -> Option<usize> {
+        match self {
+            Self::LeftTrigger => Some(0),
+            Self::RightTrigger => Some(1),
+            _ => None,
+        }
+    }
+
+    fn is_pad(self) -> bool {
+        matches!(self, Self::LeftPad | Self::RightPad | Self::CenterPad)
+    }
+
+    fn is_stick(self) -> bool {
+        matches!(self, Self::LeftStick | Self::RightStick)
+    }
+}
+
+/// Buttons that exist whatever the layout makes of them. Their presses are
+/// followed at all times, so one that was already held when the layout changed
+/// isn't taken for a new press.
+const BUTTONS: &[(Source, Input)] = &[
+    (Source::Diamond, Input::A), (Source::Diamond, Input::B), (Source::Diamond, Input::X), (Source::Diamond, Input::Y),
+    (Source::Dpad, Input::North), (Source::Dpad, Input::South), (Source::Dpad, Input::East), (Source::Dpad, Input::West),
+    (Source::Switch, Input::LeftBumper), (Source::Switch, Input::RightBumper), (Source::Switch, Input::Start), (Source::Switch, Input::Back),
+    (Source::Switch, Input::BackLeft), (Source::Switch, Input::BackRight), (Source::Switch, Input::BackLeft2), (Source::Switch, Input::BackRight2),
+    (Source::Switch, Input::Capture),
+    (Source::LeftStick, Input::Click), (Source::RightStick, Input::Click),
+    (Source::LeftTrigger, Input::Click), (Source::RightTrigger, Input::Click),
+    (Source::LeftPad, Input::Click), (Source::RightPad, Input::Click), (Source::CenterPad, Input::Click),
+    (Source::LeftPad, Input::Touch), (Source::RightPad, Input::Touch), (Source::CenterPad, Input::Touch),
+];
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Settings(Vec<(String, String)>);
+
+impl Settings {
+    fn of(node: &Obj) -> Self {
+        Self(node.obj("settings").into_iter().flat_map(Obj::iter)
+            .filter_map(|(k, v)| Some((k.to_ascii_lowercase(), v.as_str()?.to_string()))).collect())
+    }
+
+    fn text(&self, key: &str) -> Option<&str> {
+        self.0.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.trim())
+    }
+
+    fn number(&self, key: &str) -> Option<f32> {
+        self.text(key)?.parse().ok().filter(|v: &f32| v.is_finite())
+    }
+
+    fn millis(&self, key: &str) -> Option<Duration> {
+        self.number(key).map(|v| Duration::from_millis(v.clamp(0.0, 10_000.0) as u64))
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.number(key).is_some_and(|v| v != 0.0)
+    }
+
+    /// This group's settings over those of the group below it.
+    fn over(&self, below: &Self) -> Self {
+        Self(below.0.iter().chain(&self.0).cloned().collect())
+    }
+}
+
+/// Buttons named by `gyro_ratchet_button_mask`, for gyro activation and chords.
+fn mask_pressed(mask: u64, all: bool, pad: &PadInput) -> bool {
+    let touch = |source| pad.touch_on(source).is_some_and(|t| t.down);
+    let button = |control: Control| pad.buttons & control.button() != 0;
+    let bit = |bit: u32| match bit {
+        0 => pad.triggers[1] >= TRIGGER_FULL_PULL,
+        1 => pad.triggers[0] >= TRIGGER_FULL_PULL,
+        2 => button(Control::RB),
+        3 => button(Control::LB),
+        4 => button(Control::Y),
+        5 => button(Control::B),
+        6 => button(Control::X),
+        7 => button(Control::A),
+        8 => button(Control::Up),
+        9 => button(Control::Right),
+        10 => button(Control::Left),
+        11 => button(Control::Down),
+        12 => button(Control::Back),
+        14 => button(Control::Start),
+        15 => pad.paddles & 8 != 0,
+        16 => pad.paddles & 4 != 0,
+        17 => pad.pressed(Source::LeftPad, Input::Click),
+        18 => pad.pressed(Source::RightPad, Input::Click),
+        19 => touch(Source::LeftPad),
+        20 => touch(Source::RightPad),
+        22 => button(Control::L3),
+        24 => pad.triggers[1] >= TRIGGER_SOFT_PULL,
+        25 => pad.triggers[0] >= TRIGGER_SOFT_PULL,
+        26 => button(Control::R3),
+        41 => pad.paddles & 2 != 0,
+        42 => pad.paddles & 1 != 0,
+        _ => false,
+    };
+    let mut wanted = (0..64).filter(|b| mask >> b & 1 != 0).peekable();
+    if wanted.peek().is_none() {
+        return false;
+    }
+    if all { wanted.all(bit) } else { wanted.any(bit) }
+}
+
+impl PadInput {
+    fn touch_on(&self, source: Source) -> Option<Touch> {
+        let [first, second] = self.touch;
+        match (source, self.two_trackpads) {
+            (Source::LeftPad, true) => Some(first),
+            (Source::RightPad, true) => Some(second),
+            (Source::CenterPad, false) => Some(first),
+            // One wide pad also counts as two halves.
+            (Source::LeftPad | Source::RightPad, false) => {
+                let here = first.down && (first.x < 0.5) == (source == Source::LeftPad);
+                let x = if source == Source::LeftPad { first.x * 2.0 } else { first.x * 2.0 - 1.0 };
+                Some(if here { Touch { x, ..first } } else { Touch::default() })
+            }
+            _ => None,
+        }
+    }
+
+    /// The source as a direction, +Y up.
+    fn vector(&self, source: Source) -> [f32; 2] {
+        match source {
+            Source::LeftStick => self.left,
+            Source::RightStick => self.right,
+            Source::Dpad => {
+                let bit = |control: Control| f32::from(u8::from(self.buttons & control.button() != 0));
+                let v = [bit(Control::Right) - bit(Control::Left), bit(Control::Up) - bit(Control::Down)];
+                let length = v[0].hypot(v[1]).max(1.0);
+                v.map(|a| a / length)
+            }
+            _ if source.is_pad() => self.touch_on(source).filter(|t| t.down)
+                .map_or([0.0; 2], |t| [t.x * 2.0 - 1.0, 1.0 - t.y * 2.0]),
+            _ => [0.0; 2],
+        }
+    }
+
+    /// Buttons that need no interpretation by the layout.
+    fn pressed(&self, source: Source, input: Input) -> bool {
+        use Input as I;
+        let button = |control: Control| self.buttons & control.button() != 0;
+        match (source, input) {
+            (Source::Diamond, I::A) => button(Control::A),
+            (Source::Diamond, I::B) => button(Control::B),
+            (Source::Diamond, I::X) => button(Control::X),
+            (Source::Diamond, I::Y) => button(Control::Y),
+            (Source::Dpad, I::North) => button(Control::Up),
+            (Source::Dpad, I::South) => button(Control::Down),
+            (Source::Dpad, I::East) => button(Control::Right),
+            (Source::Dpad, I::West) => button(Control::Left),
+            (Source::Switch, I::LeftBumper) => button(Control::LB),
+            (Source::Switch, I::RightBumper) => button(Control::RB),
+            (Source::Switch, I::Start) => button(Control::Start),
+            (Source::Switch, I::Back) => button(Control::Back),
+            (Source::Switch, I::BackRight) => self.paddles & 1 != 0,
+            (Source::Switch, I::BackLeft) => self.paddles & 2 != 0,
+            (Source::Switch, I::BackRight2) => self.paddles & 4 != 0,
+            (Source::Switch, I::BackLeft2) => self.paddles & 8 != 0,
+            (Source::Switch, I::Capture) => self.capture,
+            (Source::LeftStick, I::Click) => button(Control::L3),
+            (Source::RightStick, I::Click) => button(Control::R3),
+            (Source::LeftTrigger, I::Click) => self.triggers[0] >= TRIGGER_FULL_PULL,
+            (Source::RightTrigger, I::Click) => self.triggers[1] >= TRIGGER_FULL_PULL,
+            (_, I::Click) if source.is_pad() => self.touch_on(source).is_some_and(|t| t.click),
+            (_, I::Touch) if source.is_pad() => self.touch_on(source).is_some_and(|t| t.down),
+            _ => false,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ compiled layout
+
+#[derive(Debug, Clone, PartialEq)]
+enum Action {
+    Nothing,
+    Button(u16),
+    /// Full pull of the left (0) or right (1) trigger.
+    Trigger(usize),
+    Key(u16),
+    Mouse(u8),
+    Wheel(i8),
+    ModeShift(Source, usize),
+    HoldLayer(usize),
+    AddLayer(usize),
+    RemoveLayer(usize),
+    ChangeSet(usize),
+    NextSet,
+    PreviousSet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Press {
+    Full,
+    Start,
+    Release,
+    Long(Duration),
+    Double(Duration),
+    Chord { mask: u64, all: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Activator {
+    press: Press,
+    actions: Vec<Action>,
+    interruptable: bool,
+    toggle: bool,
+    cycle: bool,
+    repeat: Option<Duration>,
+    delay_start: Duration,
+    delay_end: Duration,
+}
+
+impl Activator {
+    fn plain(action: Action) -> Self {
+        Self {
+            press: Press::Full, actions: vec![action], interruptable: true, toggle: false, cycle: false,
+            repeat: None, delay_start: Duration::ZERO, delay_end: Duration::ZERO,
+        }
+    }
+}
+
+type Binding = Vec<Activator>;
+
+#[derive(Debug)]
+struct Group {
+    mode: String,
+    settings: Settings,
+    inputs: Vec<(Input, usize)>,
+}
+
+#[derive(Debug, Default)]
+struct Preset {
+    layer: bool,
+    sources: Vec<(Source, usize)>,
+}
+
+/// Where the analog part of a source goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Analog {
+    None,
+    /// To the left (0) or right (1) stick.
+    Stick(Response, usize),
+    StickMouse(Response, f32),
+    Trigger(Response, Option<usize>),
+    PadMouse([f32; 2]),
+    GyroMouse([f32; 2]),
+    GyroStick([f32; 2], usize),
+}
+
+/// A layout ready to run.
+#[derive(Debug)]
+pub struct Layout {
+    groups: Vec<Group>,
+    bindings: Vec<Binding>,
+    presets: Vec<Preset>,
+    start: usize,
+    /// Water's own per-control bindings, on top of every action set.
+    digital_overrides: Vec<(Source, Input, usize)>,
+    analog_overrides: Vec<(Source, Analog)>,
+    /// Stick directions that an override took away from the stick.
+    cut: Vec<(Source, Input)>,
+    unsupported: BTreeSet<String>,
+}
+
+/// What a controller does without a layout: itself.
+const GAMEPAD: &str = r#"
+"controller_mappings" {
+    "group" { "id" "0" "mode" "four_buttons" "inputs" {
+        "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A" } } } }
+        "button_b" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button B" } } } }
+        "button_x" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button X" } } } }
+        "button_y" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button Y" } } } }
+    } }
+    "group" { "id" "1" "mode" "dpad" "inputs" {
+        "dpad_north" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button DPAD_UP" } } } }
+        "dpad_south" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button DPAD_DOWN" } } } }
+        "dpad_east" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button DPAD_RIGHT" } } } }
+        "dpad_west" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button DPAD_LEFT" } } } }
+    } }
+    "group" { "id" "2" "mode" "joystick_move" "inputs" { "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button JOYSTICK_LEFT" } } } } } }
+    "group" { "id" "3" "mode" "joystick_move" "inputs" { "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button JOYSTICK_RIGHT" } } } } } }
+    "group" { "id" "4" "mode" "trigger" "settings" { "deadzone_enable_type" "1" } }
+    "group" { "id" "5" "mode" "trigger" "settings" { "deadzone_enable_type" "1" } }
+    "group" { "id" "6" "mode" "switches" "inputs" {
+        "button_escape" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button START" } } } }
+        "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button SELECT" } } } }
+        "left_bumper" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button SHOULDER_LEFT" } } } }
+        "right_bumper" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button SHOULDER_RIGHT" } } } }
+    } }
+    "preset" { "id" "0" "name" "Default" "group_source_bindings" {
+        "0" "button_diamond active" "1" "dpad active" "2" "joystick active" "3" "right_joystick active"
+        "4" "left_trigger active" "5" "right_trigger active" "6" "switch active"
+    } }
+}"#;
+
+fn blocks<'a>(node: &'a Obj, name: &'a str) -> impl Iterator<Item = &'a Obj> {
+    node.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).filter_map(|(_, v)| v.as_obj())
+}
+
+/// References to action sets and layers, gathered before the bindings are read.
+struct References<'a> {
+    groups: HashMap<&'a str, usize>,
+    /// Which presets are layers, in the order commands count them.
+    layers: Vec<bool>,
+    upper_paddles: bool,
+}
+
+impl References<'_> {
+    fn input(&self, name: &str) -> Option<Input> {
+        Some(match Input::parse(name)? {
+            // Layouts that tell upper and lower paddles apart call the lower ones plain "back".
+            Input::BackLeftUpper => Input::BackLeft,
+            Input::BackRightUpper => Input::BackRight,
+            Input::BackLeft if self.upper_paddles => Input::BackLeft2,
+            Input::BackRight if self.upper_paddles => Input::BackRight2,
+            other => other,
+        })
+    }
+
+    fn action(&self, command: &str) -> Result<Action, String> {
+        let raw = command.split(',').next().unwrap_or_default().trim();
+        let mut words = raw.split_whitespace();
+        let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+        let first = words.next().unwrap_or_default().to_ascii_lowercase();
+        let second = words.next().unwrap_or_default();
+        let unsupported = || format!("command \"{raw}\"");
+        match verb.as_str() {
+            "mode_shift" => {
+                let source = Source::parse(&first).ok_or_else(unsupported)?;
+                let group = self.groups.get(second).copied().ok_or_else(unsupported)?;
+                Ok(Action::ModeShift(source, group))
+            }
+            "controller_action" => {
+                // Sets and layers are counted together, from 1.
+                let number: usize = second.parse().unwrap_or(0);
+                let target = |layer: bool| number.checked_sub(1)
+                    .filter(|&i| self.layers.get(i) == Some(&layer)).ok_or_else(unsupported);
+                match first.as_str() {
+                    "empty_binding" | "empty_sub_command" => Ok(Action::Nothing),
+                    "change_preset" if number == CHANGE_PRESET_NEXT => Ok(Action::NextSet),
+                    "change_preset" if number == CHANGE_PRESET_PREVIOUS => Ok(Action::PreviousSet),
+                    "change_preset" => target(false).map(Action::ChangeSet),
+                    "add_layer" => target(true).map(Action::AddLayer),
+                    "hold_layer" => target(true).map(Action::HoldLayer),
+                    "remove_layer" => target(true).map(Action::RemoveLayer),
+                    _ => Err(unsupported()),
+                }
+            }
+            _ => match Output::parse(command) {
+                Some(output) => digital_action(&output).ok_or_else(unsupported),
+                None => Err(unsupported()),
+            },
+        }
+    }
+
+    fn activator(&self, name: &str, node: &Obj, unsupported: &mut BTreeSet<String>) -> Option<Activator> {
+        let settings = Settings::of(node);
+        let press = match name.to_ascii_lowercase().as_str() {
+            "full_press" | "soft_press" => Press::Full,
+            "start_press" => Press::Start,
+            "release" => Press::Release,
+            "long_press" => Press::Long(settings.millis("long_press_time").unwrap_or(Duration::from_millis(500))),
+            "double_press" => Press::Double(settings.millis("double_tap_time")
+                .or_else(|| settings.millis("doubletap_max_duration")).unwrap_or(Duration::from_millis(300))),
+            "chord" => match settings.text("gyro_ratchet_button_mask").and_then(|m| m.parse().ok()).filter(|m| *m != 0) {
+                Some(mask) => Press::Chord { mask, all: settings.flag("gyro_ratchet_button_requireany_or_all") },
+                None => {
+                    unsupported.insert("chord without a partner button".into());
+                    return None;
+                }
+            },
+            _ => {
+                unsupported.insert(format!("activator \"{name}\""));
+                return None;
+            }
+        };
+        let mut actions = Vec::new();
+        for command in blocks(node, "bindings").flat_map(Obj::iter)
+            .filter(|(k, _)| k.eq_ignore_ascii_case("binding")).filter_map(|(_, v)| v.as_str())
+            .filter(|c| !c.trim().is_empty())
+        {
+            match self.action(command) {
+                Ok(action) => actions.push(action),
+                Err(what) => { unsupported.insert(what); }
+            }
+        }
+        (!actions.is_empty()).then(|| Activator {
+            interruptable: settings.number("interruptable").map_or(press == Press::Full, |v| v != 0.0),
+            toggle: settings.flag("toggle"),
+            cycle: settings.flag("cycle"),
+            repeat: settings.flag("hold_repeats")
+                .then(|| settings.millis("repeat_rate").unwrap_or(Duration::from_millis(100)).max(PULSE)),
+            delay_start: settings.millis("delay_start").unwrap_or_default(),
+            delay_end: settings.millis("delay_end").unwrap_or_default(),
+            press,
+            actions,
+        })
+    }
+}
+
+fn digital_action(output: &Output) -> Option<Action> {
+    Some(match output {
+        Output::Unassigned => Action::Nothing,
+        Output::Pad(Control::LT) => Action::Trigger(0),
+        Output::Pad(Control::RT) => Action::Trigger(1),
+        Output::Pad(control) if control.button() != 0 => Action::Button(control.button()),
+        Output::Key(key) => Action::Key(*key),
+        Output::MouseButton(button) => Action::Mouse(*button),
+        Output::Wheel(notches) => Action::Wheel(*notches),
+        Output::Pad(_) | Output::MouseMove | Output::Native(..) => return None,
+    })
+}
+
+impl Layout {
+    /// The controller as it is, with the controller's own deadzones.
+    pub fn gamepad() -> Self {
+        Self::compile(&LayoutDocument::parse(GAMEPAD).expect("built-in layout"))
+    }
+
+    /// Read a layout. A document with nothing but Water's own bindings gets
+    /// them on top of a plain gamepad.
+    pub fn compile(doc: &LayoutDocument) -> Self {
+        let base = LayoutDocument::parse(GAMEPAD).expect("built-in layout");
+        let has_presets = blocks(doc.mappings(), "preset").next().is_some();
+        let mut layout = Self::read(if has_presets { doc.mappings() } else { base.mappings() });
+        for (control, output) in doc.overrides() {
+            layout.set_override(control, &output);
+        }
+        layout
+    }
+
+    fn read(m: &Obj) -> Self {
+        let mut preset_nodes: Vec<&Obj> = blocks(m, "preset").collect();
+        let id = |p: &&Obj| p.str("id").and_then(|id| id.parse::<u32>().ok()).unwrap_or(u32::MAX);
+        preset_nodes.sort_by_key(id);
+        let layer_names = m.obj("action_layers");
+        let group_nodes: Vec<&Obj> = blocks(m, "group").collect();
+        let references = References {
+            groups: group_nodes.iter().enumerate().filter_map(|(i, g)| Some((g.str("id")?, i))).collect(),
+            layers: preset_nodes.iter().map(|p| p.str("name").is_some_and(|n| layer_names.is_some_and(|l| l.get(n).is_some()))).collect(),
+            upper_paddles: group_nodes.iter().filter_map(|g| g.obj("inputs")).flat_map(Obj::iter)
+                .any(|(name, _)| matches!(Input::parse(name), Some(Input::BackLeftUpper | Input::BackRightUpper))),
+        };
+        let presets: Vec<Preset> = preset_nodes.iter().zip(&references.layers).map(|(node, &layer)| Preset {
+            layer,
+            sources: node.obj("group_source_bindings").into_iter().flat_map(Obj::iter).filter_map(|(id, state)| {
+                let mut words = state.as_str()?.split_whitespace();
+                let source = Source::parse(words.next()?)?;
+                let active = words.next()?.eq_ignore_ascii_case("active");
+                // Mode shift groups wait for their button.
+                (active && words.next().is_none()).then_some((source, *references.groups.get(id)?))
+            }).collect(),
+        }).collect();
+        let mut layout = Self {
+            groups: Vec::new(), bindings: Vec::new(), start: presets.iter().position(|p| !p.layer).unwrap_or(0), presets,
+            digital_overrides: Vec::new(), analog_overrides: Vec::new(), cut: Vec::new(), unsupported: BTreeSet::new(),
+        };
+
+        let mut skipped = Vec::new();
+        for node in &group_nodes {
+            let mut lost = BTreeSet::new();
+            let mut inputs = Vec::new();
+            for (name, raw) in node.obj("inputs").into_iter().flat_map(Obj::iter) {
+                let Some(raw) = raw.as_obj() else { continue };
+                let activators: Binding = raw.obj("activators").into_iter().flat_map(Obj::iter)
+                    .filter_map(|(kind, a)| references.activator(kind, a.as_obj()?, &mut lost)).collect();
+                if activators.is_empty() {
+                    continue;
+                }
+                let Some(input) = references.input(name) else {
+                    lost.insert(format!("input \"{name}\""));
+                    continue;
+                };
+                inputs.push((input, layout.bindings.len()));
+                layout.bindings.push(activators);
+            }
+            skipped.push(lost);
+            layout.groups.push(Group {
+                mode: node.str("mode").unwrap_or_default().to_ascii_lowercase(),
+                settings: Settings::of(node),
+                inputs,
+            });
+        }
+        let uses = layout.uses();
+        // Only what the layout can reach is worth a warning.
+        for &(source, group) in &uses {
+            layout.unsupported.append(&mut skipped[group]);
+            if let Some(what) = layout.unsupported_mode(source, group) {
+                layout.unsupported.insert(what);
+            }
+        }
+        // Steam fills an analog trigger to the end on a full pull. Where the
+        // same pull already drives that trigger, pressing it as well would
+        // only cut off its last tenth.
+        let own_pull: Vec<(usize, usize)> = uses.iter()
+            .filter_map(|&(source, group)| {
+                let Analog::Trigger(_, Some(target)) = layout.analog(source, group, &layout.groups[group].settings) else { return None };
+                let click = layout.groups[group].inputs.iter().find(|(input, _)| *input == Input::Click)?.1;
+                Some((click, target))
+            }).collect();
+        for (binding, target) in own_pull {
+            for activator in &mut layout.bindings[binding] {
+                for action in &mut activator.actions {
+                    if *action == Action::Trigger(target) {
+                        *action = Action::Nothing;
+                    }
+                }
+            }
+        }
+        layout
+    }
+
+    /// Features of the layout that Water can't reproduce, for the log and the settings page.
+    pub fn unsupported(&self) -> impl Iterator<Item = &str> {
+        self.unsupported.iter().map(String::as_str)
+    }
+
+    /// Whether any part of the layout needs a keyboard or mouse.
+    pub fn uses_keyboard_or_mouse(&self) -> bool {
+        self.bindings.iter().flatten().flat_map(|a| &a.actions)
+            .any(|a| matches!(a, Action::Key(_) | Action::Mouse(_) | Action::Wheel(_)))
+            || self.analog_overrides.iter().any(|(_, a)| a.moves_mouse())
+            || self.uses().iter().any(|&(source, group)| self.analog(source, group, &self.groups[group].settings).moves_mouse())
+    }
+
+    /// Every group the layout can put on a source: from its sets and layers, then through mode shifts.
+    fn uses(&self) -> BTreeSet<(Source, usize)> {
+        let mut found = BTreeSet::new();
+        let mut open: Vec<(Source, usize)> = self.presets.iter().flat_map(|p| p.sources.iter().copied()).collect();
+        while let Some(entry) = open.pop() {
+            if found.insert(entry) {
+                let actions = self.groups[entry.1].inputs.iter().flat_map(|(_, b)| &self.bindings[*b]).flat_map(|a| &a.actions);
+                open.extend(actions.filter_map(|a| match a { Action::ModeShift(source, group) => Some((*source, *group)), _ => None }));
+            }
+        }
+        found
+    }
+
+    fn set_override(&mut self, control: Control, output: &Output) {
+        let (source, input) = control.steam();
+        let Some(source) = Source::parse(source) else { return };
+        let response = Response::from_settings(&Settings::default());
+        let stick = |target: &Control| usize::from(*target == Control::RightStick);
+        let analog = match (source, input, output) {
+            (_, "", Output::Pad(target @ (Control::LeftStick | Control::RightStick))) if source == Source::Gyro => {
+                Some(Analog::GyroStick([1.0; 2], stick(target)))
+            }
+            (_, "", Output::MouseMove) if source == Source::Gyro => Some(Analog::GyroMouse([1.0; 2])),
+            (_, "", Output::Pad(target @ (Control::LeftStick | Control::RightStick))) => Some(Analog::Stick(response, stick(target))),
+            (_, "", Output::MouseMove) => Some(Analog::StickMouse(response, 1.0)),
+            (_, "", _) => Some(Analog::None),
+            _ if source.trigger_side().is_some() => {
+                let response = Response { source: DeadzoneSource::Preference, ..response };
+                let target = match output {
+                    Output::Pad(Control::LT) => Some(0),
+                    Output::Pad(Control::RT) => Some(1),
+                    _ => None,
+                };
+                Some(Analog::Trigger(response, target))
+            }
+            _ => None,
+        };
+        if let Some(analog) = analog {
+            self.analog_overrides.push((source, analog));
+            if input.is_empty() || matches!(analog, Analog::Trigger(_, Some(_))) {
+                // The soft pull may no longer do what the layout bound to it.
+                if !input.is_empty() {
+                    self.bind_override(source, Input::Edge, Action::Nothing);
+                    self.bind_override(source, Input::Click, Action::Nothing);
+                }
+                return;
+            }
+        }
+        let Some(input) = Input::parse(input) else { return };
+        let Some(action) = digital_action(output) else { return };
+        if source.is_stick() && input != Input::Click {
+            self.cut.push((source, input));
+        }
+        if source.trigger_side().is_some() {
+            self.bind_override(source, Input::Click, Action::Nothing);
+        }
+        self.bind_override(source, input, action);
+    }
+
+    fn bind_override(&mut self, source: Source, input: Input, action: Action) {
+        self.digital_overrides.push((source, input, self.bindings.len()));
+        self.bindings.push(vec![Activator::plain(action)]);
+    }
+
+    fn unsupported_mode(&self, source: Source, group: usize) -> Option<String> {
+        let group = &self.groups[group];
+        let mode = group.mode.as_str();
+        let known = match mode {
+            "" | "none" | "disabled" | "four_buttons" | "dpad" | "switches" | "single_button" | "buttons" => true,
+            "trigger" => source.trigger_side().is_some(),
+            "joystick_move" => source.is_stick() || source.is_pad() || source == Source::Dpad,
+            "joystick_camera" | "mouse_joystick" => source.is_stick() || source == Source::Gyro,
+            "joystick_mouse" => source.is_stick() || source == Source::Dpad,
+            "absolute_mouse" | "relative_mouse" => source.is_stick() || source.is_pad() || source == Source::Gyro,
+            "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
+            _ => false,
+        };
+        if !known {
+            return Some(format!("mode \"{mode}\" on {}", source.label()));
+        }
+        (mode == "trigger" && group.settings.number("adaptive_threshold").is_some_and(|v| v >= 2.0))
+            .then(|| "hip fire trigger styles".into())
+    }
+
+    fn analog(&self, source: Source, group: usize, settings: &Settings) -> Analog {
+        let mode = self.groups[group].mode.as_str();
+        let sensitivity = settings.number("sensitivity").unwrap_or(100.0).clamp(0.0, 2000.0) / 100.0;
+        let vertical = settings.number("sensitivity_vert_scale").unwrap_or(100.0).clamp(0.0, 1000.0) / 100.0;
+        let sign = |key| if settings.flag(key) { -1.0 } else { 1.0 };
+        let speed = [sensitivity * sign("invert_x"), sensitivity * vertical * sign("invert_y")];
+        let output = settings.text("output_joystick").map(|v| match v.to_ascii_lowercase().as_str() {
+            "left" => 0,
+            "right" => 1,
+            v => v.parse::<i32>().unwrap_or(0),
+        });
+        let response = || Response::from_settings(settings);
+        let own_side = usize::from(matches!(source, Source::RightStick | Source::RightPad));
+        match mode {
+            "trigger" => match source.trigger_side() {
+                Some(side) => Analog::Trigger(
+                    if settings.0.iter().any(|(k, _)| k.starts_with("deadzone")) { response() }
+                    else { Response { source: DeadzoneSource::Off, ..response() } },
+                    match settings.number("output_trigger") {
+                        Some(1.0) => Some(0),
+                        Some(2.0) => Some(1),
+                        Some(_) => None,
+                        None => Some(side),
+                    },
+                ),
+                None => Analog::None,
+            },
+            "joystick_move" | "joystick_camera" | "mouse_joystick" | "gyro_to_joystick" if source == Source::Gyro => {
+                Analog::GyroStick(speed, if output == Some(0) { 0 } else { 1 })
+            }
+            "joystick_move" | "joystick_camera" | "mouse_joystick" if source.is_stick() || source.is_pad() || source == Source::Dpad => {
+                if source.is_pad() && mode != "joystick_move" {
+                    return Analog::None;
+                }
+                let default = if mode == "joystick_move" { own_side } else { 1 };
+                match output {
+                    Some(2 | 3) => Analog::StickMouse(response(), sensitivity),
+                    Some(side) => Analog::Stick(response(), usize::from(side == 1)),
+                    None => Analog::Stick(response(), default),
+                }
+            }
+            "joystick_mouse" | "absolute_mouse" | "relative_mouse" if source.is_stick() || source == Source::Dpad => {
+                Analog::StickMouse(response(), sensitivity)
+            }
+            "absolute_mouse" | "relative_mouse" if source.is_pad() => Analog::PadMouse(speed),
+            "absolute_mouse" | "relative_mouse" | "gyro_to_mouse" if source == Source::Gyro => Analog::GyroMouse(speed),
+            _ => Analog::None,
+        }
+    }
+}
+
+impl Analog {
+    fn moves_mouse(self) -> bool {
+        matches!(self, Self::StickMouse(..) | Self::PadMouse(_) | Self::GyroMouse(_))
+    }
+}
+
+// ------------------------------------------------------------------ activators
+
+#[derive(Debug, Clone, Default)]
+struct ActivatorState {
+    wanted: bool,
+    /// A one-shot activator holds its output until here.
+    pulse: Option<Duration>,
+    /// Edges on their way through the start and end delays.
+    edges: VecDeque<(Duration, bool)>,
+    gate: bool,
+    toggled: bool,
+    on_since: Duration,
+    output: bool,
+    turn: usize,
+}
+
+impl ActivatorState {
+    fn idle(&self) -> bool {
+        !self.wanted && self.pulse.is_none() && self.edges.is_empty() && !self.gate && !self.output && !self.toggled
+    }
+
+    /// Returns (output is on, output has just come on).
+    fn step(&mut self, activator: &Activator, wanted: bool, pulse: bool, now: Duration) -> (bool, bool) {
+        if pulse {
+            self.pulse = Some(now + PULSE);
+        }
+        self.pulse = self.pulse.filter(|end| now < *end);
+        let wanted = wanted || self.pulse.is_some();
+        if wanted != self.wanted {
+            self.wanted = wanted;
+            let mut at = now + if wanted { activator.delay_start } else { activator.delay_end };
+            // A tap shorter than the start delay still arrives, and in order.
+            if let Some((last, _)) = self.edges.back() {
+                at = at.max(*last + PULSE);
+            }
+            self.edges.push_back((at, wanted));
+        }
+        while let Some(&(at, state)) = self.edges.front() {
+            if at > now {
+                break;
+            }
+            self.edges.pop_front();
+            if state && !self.gate {
+                self.toggled = !self.toggled;
+                self.on_since = now;
+                self.turn = self.turn.wrapping_add(1);
+            }
+            self.gate = state;
+        }
+        let mut on = if activator.toggle { self.toggled } else { self.gate };
+        if !activator.toggle {
+            self.toggled = false;
+        }
+        if on && let Some(interval) = activator.repeat {
+            let phase = (now - self.on_since).as_micros() % interval.as_micros().max(1);
+            on = phase * 2 < interval.as_micros();
+        }
+        let fired = on && !self.output;
+        self.output = on;
+        (on, fired)
+    }
+}
+
+/// One input's press as a whole, which its activators judge.
+#[derive(Debug, Clone, Default)]
+struct BindingState {
+    down: bool,
+    since: Duration,
+    /// Start of a tap that a second press may still turn into a double press.
+    tap: Option<Duration>,
+    second: bool,
+    chorded: bool,
+    activators: Vec<ActivatorState>,
+}
+
+impl BindingState {
+    fn idle(&self) -> bool {
+        !self.down && self.tap.is_none() && self.activators.iter().all(ActivatorState::idle)
+    }
+
+    fn step(&mut self, binding: &Binding, down: bool, now: Duration, pad: &PadInput, mut emit: impl FnMut(&Action, bool)) {
+        self.activators.resize_with(binding.len(), Default::default);
+        let double = binding.iter().filter_map(|a| match a.press { Press::Double(d) => Some(d), _ => None }).max();
+        let long = binding.iter().filter_map(|a| match a.press { Press::Long(d) => Some(d), _ => None }).min();
+        let chord = binding.iter().any(|a| matches!(a.press, Press::Chord { mask, all } if mask_pressed(mask, all, pad)));
+
+        let (pressed, released) = (down && !self.down, !down && self.down);
+        self.down = down;
+        let mut tapped = false;
+        if pressed {
+            self.second = double.is_some_and(|window| self.tap.take().is_some_and(|t| now - t <= window));
+            self.since = now;
+            self.chorded = chord;
+        }
+        let held = now - self.since;
+        let became_long = long.is_some_and(|l| held >= l);
+        if released && !self.second && !self.chorded && !became_long {
+            match double {
+                // Too early to tell. Without a second press in time it was a tap.
+                Some(window) if held < window => self.tap = Some(self.since),
+                // The full press is already on, unless it was waiting for the long press.
+                _ => tapped = long.is_some(),
+            }
+        }
+        if let (Some(start), Some(window)) = (self.tap, double)
+            && now - start > window
+        {
+            self.tap = None;
+            tapped = true;
+        }
+
+        for (activator, state) in binding.iter().zip(&mut self.activators) {
+            let (wanted, pulse) = match activator.press {
+                Press::Full if !activator.interruptable => (down, false),
+                Press::Full => {
+                    let waiting = long.is_some() || double.is_some_and(|window| held < window);
+                    (down && !waiting && !self.second && !self.chorded, tapped)
+                }
+                Press::Start => (false, pressed),
+                Press::Release => (false, released && !(activator.interruptable && (self.second || became_long))),
+                Press::Long(time) => (down && !self.second && held >= time, false),
+                Press::Double(_) => (down && self.second, false),
+                Press::Chord { .. } => (down && self.chorded, false),
+            };
+            let (on, fired) = state.step(activator, wanted, pulse, now);
+            if !on {
+                continue;
+            }
+            if activator.cycle {
+                let turn = state.turn.wrapping_sub(1) % activator.actions.len();
+                emit(&activator.actions[turn], fired);
+            } else {
+                activator.actions.iter().for_each(|action| emit(action, fired));
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ engine
+
+/// One source as the current action set, layers and mode shifts have it.
+#[derive(Debug, Clone)]
+struct SourceView {
+    analog: Analog,
+    mode: String,
+    settings: Settings,
+    inputs: Vec<(Input, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Slot {
+    down: bool,
+    /// The binding this press started with, which keeps it until release.
+    owner: Option<usize>,
+}
+
+/// Runs a [`Layout`] for one controller.
+#[derive(Debug)]
+pub struct Engine {
+    layout: Arc<Layout>,
+    set: usize,
+    layers: Vec<usize>,
+    held_layers: Vec<usize>,
+    shifts: Vec<(Source, usize)>,
+    view: HashMap<Source, SourceView>,
+    states: Vec<BindingState>,
+    slots: HashMap<(Source, Input), Slot>,
+    last_step: Option<Duration>,
+    last_touch: HashMap<Source, [f32; 2]>,
+    gyro_button: bool,
+    gyro_toggled: bool,
+}
+
+impl Engine {
+    pub fn new(layout: Arc<Layout>) -> Self {
+        let mut engine = Self {
+            set: layout.start,
+            states: vec![BindingState::default(); layout.bindings.len()],
+            layout,
+            layers: Vec::new(),
+            held_layers: Vec::new(),
+            shifts: Vec::new(),
+            view: HashMap::new(),
+            slots: HashMap::new(),
+            last_step: None,
+            last_touch: HashMap::new(),
+            gyro_button: false,
+            gyro_toggled: false,
+        };
+        engine.rebuild_view();
+        engine
+    }
+
+    pub fn layout(&self) -> &Arc<Layout> {
+        &self.layout
+    }
+
+    fn rebuild_view(&mut self) {
+        let layout = &self.layout;
+        let mut stacks: HashMap<Source, Vec<usize>> = HashMap::new();
+        for preset in std::iter::once(&self.set).chain(&self.layers).chain(&self.held_layers) {
+            for &(source, group) in layout.presets.get(*preset).into_iter().flat_map(|p| &p.sources) {
+                stacks.entry(source).or_default().push(group);
+            }
+        }
+        for &(source, group) in &self.shifts {
+            stacks.insert(source, vec![group]);
+        }
+        self.view.clear();
+        for (source, stack) in stacks {
+            let mut settings = Settings::default();
+            let mut mode = "";
+            let mut inputs: Vec<(Input, usize)> = Vec::new();
+            let mut top = stack[0];
+            for index in stack {
+                let group = &layout.groups[index];
+                // A layer changes parts of a group, or replaces it with another mode.
+                if group.mode == mode {
+                    settings = group.settings.over(&settings);
+                } else {
+                    settings = group.settings.clone();
+                    inputs.clear();
+                    mode = &group.mode;
+                }
+                for &(input, binding) in &group.inputs {
+                    inputs.retain(|(i, _)| *i != input);
+                    inputs.push((input, binding));
+                }
+                top = index;
+            }
+            let analog = layout.analog(source, top, &settings);
+            self.view.insert(source, SourceView { analog, mode: mode.to_string(), settings, inputs });
+        }
+        let blank = || SourceView { analog: Analog::None, mode: String::new(), settings: Settings::default(), inputs: Vec::new() };
+        for &(source, analog) in &layout.analog_overrides {
+            let view = self.view.entry(source).or_insert_with(blank);
+            // Keep the layout's own response when only the destination changes.
+            view.analog = match (analog, view.analog) {
+                (Analog::Stick(_, to), Analog::Stick(response, _) | Analog::StickMouse(response, _)) => Analog::Stick(response, to),
+                (Analog::StickMouse(_, speed), Analog::Stick(response, _)) => Analog::StickMouse(response, speed),
+                (Analog::Trigger(_, to), Analog::Trigger(response, _)) => Analog::Trigger(response, to),
+                (analog, _) => analog,
+            };
+        }
+        for &(source, input, binding) in &layout.digital_overrides {
+            let view = self.view.entry(source).or_insert_with(blank);
+            view.inputs.retain(|(i, _)| *i != input);
+            view.inputs.push((input, binding));
+        }
+    }
+
+    pub fn step(&mut self, pad: &PadInput, preferences: &Preferences, now: Duration) -> PadOutput {
+        let elapsed = self.last_step.map_or(Duration::ZERO, |last| now.saturating_sub(last)).min(Duration::from_millis(50));
+        self.last_step = Some(now);
+        let mut out = PadOutput::default();
+
+        self.follow_presses(pad, now);
+        let mut down = vec![false; self.states.len()];
+        for owner in self.slots.values().filter_map(|s| s.owner) {
+            down[owner] = true;
+        }
+        let layout = self.layout.clone();
+        let (mut shifts, mut held_layers, mut changes) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, state) in self.states.iter_mut().enumerate() {
+            if !down[index] && state.idle() {
+                continue;
+            }
+            state.step(&layout.bindings[index], down[index], now, pad, |action, fired| match action {
+                Action::Nothing => {}
+                Action::Button(bits) => out.buttons |= bits,
+                Action::Trigger(side) => out.triggers[*side] = 1.0,
+                Action::Key(key) => { out.keys.insert(*key); }
+                Action::Mouse(button) => { out.mouse_buttons.insert(*button); }
+                Action::Wheel(notches) => out.wheel += if fired { i32::from(*notches) } else { 0 },
+                Action::ModeShift(source, group) => shifts.push((*source, *group)),
+                Action::HoldLayer(layer) => {
+                    if !held_layers.contains(layer) { held_layers.push(*layer) }
+                }
+                other => if fired { changes.push(other.clone()) },
+            });
+        }
+        self.run_analog(pad, preferences, elapsed, &mut out);
+        self.apply_changes(changes, shifts, held_layers);
+        out
+    }
+
+    fn apply_changes(&mut self, changes: Vec<Action>, shifts: Vec<(Source, usize)>, held_layers: Vec<usize>) {
+        let mut stale = self.shifts != shifts || self.held_layers != held_layers;
+        self.shifts = shifts;
+        self.held_layers = held_layers;
+        for change in changes {
+            stale = true;
+            let set = match change {
+                Action::AddLayer(layer) => {
+                    self.layers.retain(|l| *l != layer);
+                    self.layers.push(layer);
+                    continue;
+                }
+                Action::RemoveLayer(layer) => {
+                    self.layers.retain(|l| *l != layer);
+                    continue;
+                }
+                Action::ChangeSet(set) => set,
+                Action::NextSet => self.neighbour_set(1),
+                Action::PreviousSet => self.neighbour_set(-1),
+                _ => continue,
+            };
+            if set != self.set {
+                self.set = set;
+                self.layers.clear();
+                // Toggles belong to the set they were switched on in.
+                self.states.iter_mut().filter(|s| !s.down).for_each(|s| *s = BindingState::default());
+            }
+        }
+        if stale {
+            self.rebuild_view();
+        }
+    }
+
+    fn neighbour_set(&self, step: isize) -> usize {
+        let sets: Vec<usize> = (0..self.layout.presets.len()).filter(|&i| !self.layout.presets[i].layer).collect();
+        let here = sets.iter().position(|&s| s == self.set).unwrap_or(0) as isize;
+        sets.get((here + step).rem_euclid(sets.len().max(1) as isize) as usize).copied().unwrap_or(self.set)
+    }
+
+    fn follow_presses(&mut self, pad: &PadInput, now: Duration) {
+        let binding = |view: &HashMap<Source, SourceView>, source, input| {
+            view.get(&source)?.inputs.iter().find(|(i, _)| *i == input).map(|(_, b)| *b)
+        };
+        for &(source, input) in BUTTONS {
+            let down = pad.pressed(source, input);
+            let slot = self.slots.entry((source, input)).or_default();
+            if down && !slot.down {
+                slot.owner = binding(&self.view, source, input);
+            } else if !down {
+                slot.owner = None;
+            }
+            slot.down = down;
+        }
+        // Directions and soft pulls depend on the layout, so they follow it at once.
+        let analog_inputs = |source, input| !BUTTONS.contains(&(source, input));
+        for (&(source, input), slot) in &mut self.slots {
+            if analog_inputs(source, input) && binding(&self.view, source, input).is_none() {
+                *slot = Slot::default();
+            }
+        }
+        for (&source, view) in &self.view {
+            for &(input, binding) in view.inputs.iter().filter(|(input, _)| analog_inputs(source, *input)) {
+                let slot = self.slots.entry((source, input)).or_default();
+                slot.down = self.layout.cut.contains(&(source, input)) && is_past(pad.vector(source), input, 0.5)
+                    || !self.layout.cut.contains(&(source, input)) && view.pressed(pad, source, input, slot.down, now);
+                slot.owner = slot.down.then_some(binding);
+            }
+        }
+    }
+
+    fn run_analog(&mut self, pad: &PadInput, preferences: &Preferences, elapsed: Duration, out: &mut PadOutput) {
+        let seconds = elapsed.as_secs_f32();
+        let mut touching = HashMap::new();
+        let gyro_on = self.gyro_enabled(pad);
+        let mut sticks = [[0.0f32; 2]; 2];
+        for (&source, view) in &self.view {
+            let preference = match source {
+                Source::LeftStick => preferences.left_deadzone,
+                Source::RightStick => preferences.right_deadzone,
+                Source::LeftTrigger | Source::RightTrigger => preferences.trigger_threshold,
+                _ => 0.0,
+            };
+            let vector = || {
+                let mut v = pad.vector(source);
+                for (_, direction) in self.layout.cut.iter().filter(|(s, _)| *s == source) {
+                    match direction {
+                        Input::North => v[1] = v[1].min(0.0),
+                        Input::South => v[1] = v[1].max(0.0),
+                        Input::East => v[0] = v[0].min(0.0),
+                        Input::West => v[0] = v[0].max(0.0),
+                        _ => {}
+                    }
+                }
+                v
+            };
+            let mut push = |side: usize, v: [f32; 2]| (0..2).for_each(|i| sticks[side][i] += v[i]);
+            match view.analog {
+                Analog::None => {}
+                Analog::Stick(response, side) => push(side, response.stick(vector(), preference)),
+                Analog::StickMouse(response, sensitivity) => {
+                    let [x, y] = response.stick(vector(), preference);
+                    out.motion[0] += x * STICK_MOUSE_SPEED * sensitivity * seconds;
+                    out.motion[1] -= y * STICK_MOUSE_SPEED * sensitivity * seconds;
+                }
+                Analog::Trigger(response, target) => {
+                    if let (Some(side), Some(target)) = (source.trigger_side(), target) {
+                        out.triggers[target] = out.triggers[target].max(response.trigger(pad.triggers[side], preference));
+                    }
+                }
+                Analog::PadMouse(speed) => {
+                    let Some(touch) = pad.touch_on(source).filter(|t| t.down) else { continue };
+                    if let Some([x, y]) = self.last_touch.get(&source) {
+                        out.motion[0] += (touch.x - x) * PAD_MOUSE_SPEED * speed[0];
+                        out.motion[1] += (touch.y - y) * PAD_MOUSE_SPEED * speed[1];
+                    }
+                    touching.insert(source, [touch.x, touch.y]);
+                }
+                Analog::GyroMouse(speed) => {
+                    if let Some([pitch, yaw, _]) = pad.gyro.filter(|_| gyro_on) {
+                        out.motion[0] -= yaw * GYRO_MOUSE_SPEED * speed[0] * seconds;
+                        out.motion[1] -= pitch * GYRO_MOUSE_SPEED * speed[1] * seconds;
+                    }
+                }
+                Analog::GyroStick(speed, side) => {
+                    if let Some([pitch, yaw, _]) = pad.gyro.filter(|_| gyro_on) {
+                        push(side, [-yaw / GYRO_STICK_FULL * speed[0], pitch / GYRO_STICK_FULL * speed[1]]);
+                    }
+                }
+            }
+        }
+        self.last_touch = touching;
+        [out.left, out.right] = sticks.map(|v| v.map(|a| a.clamp(-1.0, 1.0)));
+    }
+
+    /// Steam's default is a gyro that only runs while a trackpad is touched.
+    fn gyro_enabled(&mut self, pad: &PadInput) -> bool {
+        let Some(view) = self.view.get(&Source::Gyro) else { return false };
+        if self.layout.analog_overrides.iter().any(|(source, _)| *source == Source::Gyro) {
+            return true;
+        }
+        let settings = &view.settings;
+        let mask = settings.text("gyro_ratchet_button_mask").and_then(|m| m.parse::<u64>().ok())
+            .or_else(|| settings.number("gyro_button").map(|n| legacy_gyro_mask(n as u32)));
+        let mask = mask.unwrap_or(1 << 20);
+        if mask == 0 {
+            return true;
+        }
+        let pressed = mask_pressed(mask, settings.flag("gyro_ratchet_button_requireany_or_all"), pad);
+        if pressed && !self.gyro_button {
+            self.gyro_toggled = !self.gyro_toggled;
+        }
+        self.gyro_button = pressed;
+        match settings.number("gyro_button_invert") {
+            Some(0.0) => !pressed,
+            Some(2.0) => self.gyro_toggled,
+            _ => pressed,
+        }
+    }
+}
+
+/// Older layouts name one gyro button by number instead of a mask.
+fn legacy_gyro_mask(button: u32) -> u64 {
+    const BITS: [(u32, u32); 20] = [
+        (1, 20), (2, 19), (3, 18), (4, 17), (5, 2), (6, 3), (7, 16), (8, 15), (9, 0), (10, 1),
+        (11, 24), (12, 25), (13, 7), (14, 5), (15, 6), (16, 4), (17, 22), (18, 26), (24, 42), (25, 41),
+    ];
+    if button == 0 {
+        return 0;
+    }
+    BITS.iter().find(|(n, _)| *n == button).map_or(1 << 20, |(_, bit)| 1 << bit)
+}
+
+fn is_past([x, y]: [f32; 2], direction: Input, limit: f32) -> bool {
+    match direction {
+        Input::North | Input::Y => y > limit,
+        Input::South | Input::A => y < -limit,
+        Input::East | Input::B => x > limit,
+        Input::West | Input::X => x < -limit,
+        _ => false,
+    }
+}
+
+impl SourceView {
+    fn pressed(&self, pad: &PadInput, source: Source, input: Input, was_down: bool, now: Duration) -> bool {
+        // Don't flicker on the threshold.
+        let slack = if was_down { 0.02 } else { 0.0 };
+        let radius = |key, default: f32| self.settings.number(key).map_or(default, |v| v / FULL_SCALE);
+        if let Some(side) = source.trigger_side() {
+            return input == Input::Edge && pad.triggers[side] >= (radius("edge_binding_radius", TRIGGER_SOFT_PULL) - slack).max(0.01);
+        }
+        let v = pad.vector(source);
+        let distance = v[0].hypot(v[1]);
+        if input == Input::Edge {
+            if source.is_pad() && !pad.touch_on(source).is_some_and(|t| t.down) {
+                return false;
+            }
+            let outside = distance >= radius("edge_binding_radius", STICK_EDGE) - slack;
+            return outside != self.settings.flag("edge_binding_invert");
+        }
+        let needs_click = self.settings.number("requires_click").map_or(source.is_pad(), |v| v != 0.0);
+        if needs_click && source.is_pad() && !pad.pressed(source, Input::Click) {
+            return false;
+        }
+        if distance <= (radius("deadzone", DIRECTION_DEADZONE) - slack).max(0.01) {
+            return false;
+        }
+        if self.settings.number("layout") == Some(2.0) {
+            // Pulses as long as the stick is far out, for games that only know a d-pad.
+            let period = self.settings.number("analog_emulation_period").unwrap_or(30.0).clamp(20.0, 500.0);
+            let phase = now.as_secs_f32() * 1000.0 % period / period;
+            return is_past(v, input, phase.max(0.1));
+        }
+        let [x, y] = v.map(|a| a / distance);
+        // How far off its own direction the stick may point, as a cosine.
+        let limit = match self.settings.number("layout") {
+            Some(0.0) => 0.707,
+            Some(3.0) => 0.5,
+            _ if self.mode == "four_buttons" => 0.707,
+            _ => 0.383,
+        };
+        is_past([x, y], input, limit)
+    }
+}

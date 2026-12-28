@@ -12,10 +12,10 @@ pub struct VirtualPadState {
 
 #[cfg(target_os = "linux")]
 #[path = "vpad_linux.rs"]
-mod linux;
+pub(crate) mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{VirtualXboxPad, is_available};
+pub use linux::{STEAM_VIRTUAL, VirtualXboxPad, XBOX_360, is_available};
 
 pub fn backend_name() -> &'static str {
     "uinput"
