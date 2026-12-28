@@ -79,19 +79,11 @@ pub fn show(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, ti
         if back.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             p.fullscreen = false;
         }
-        let main = ctx.input(|i| i.viewport().outer_rect);
         if p.ui.shown.is_some() && !p.ui.fs_logged {
             tracing::debug!("video: full screen");
             p.ui.fs_logged = true;
         }
-        // Like a web player's full screen: a borderless window covering the
-        // whole monitor the app is on (taskbar included).
-        let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
-        let area = main.and_then(|r| monitor_at(r.center(), ppp)).or(main);
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_decorations(false).with_resizable(false).with_taskbar(false);
-        if let Some(r) = area {
-            builder = builder.with_position(r.min).with_inner_size(r.size());
-        }
+        let builder = full_screen_window(title);
         // The full-screen window is painted during the main window's pass:
         // keep both going (the player paces itself at the video's frame rate).
         ctx.request_repaint_after_for(std::time::Duration::from_millis(100), egui::ViewportId::ROOT);
@@ -119,9 +111,14 @@ pub fn show(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, ti
     draw(ui, t, rect, p, poster, false)
 }
 
-
-fn monitor_at(_: Pos2, _: f32) -> Option<Rect> {
-    None
+/// Let the compositor place and size the fullscreen window, including on Wayland.
+fn full_screen_window(title: &str) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_app_id("water")
+        .with_title(title)
+        .with_decorations(false)
+        .with_taskbar(false)
+        .with_fullscreen(true)
 }
 
 fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullscreen: bool) -> Shown {
@@ -205,10 +202,11 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
     }
 
     let out = Shown { ended: p.take_ended() };
-    if area.clicked() {
+    let (clicked, double_clicked) = clicks(ui, rect, &area, fullscreen);
+    if clicked {
         p.toggle();
     }
-    if area.double_clicked() {
+    if double_clicked {
         p.fullscreen = !fullscreen;
     }
 
@@ -229,6 +227,17 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
         controls(ui, t, rect, p, fullscreen, id);
     }
     out
+}
+
+/// Whether the video was clicked, and double clicked. Hyprland tells a new
+/// full-screen window where the pointer was in relation to the old one, and
+/// nothing more until the mouse moves. That can be outside the window: a click
+/// there counts as one on the video. Until the mouse moves this also takes
+/// clicks on the controls, whose real place we don't know.
+fn clicks(ui: &Ui, rect: Rect, area: &egui::Response, fullscreen: bool) -> (bool, bool) {
+    let (outside, clicked, double) = ui.input(|i| (i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)), i.pointer.primary_clicked(), i.pointer.button_double_clicked(egui::PointerButton::Primary)));
+    let lost = fullscreen && outside;
+    (area.clicked() || lost && clicked, area.double_clicked() || lost && double)
 }
 
 fn unmute(ctx: &egui::Context, p: &mut Player) {
@@ -414,5 +423,51 @@ fn controls(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, fullscreen: bool
                 p.ui.menu = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_screen_asks_the_compositor_to_size_the_window() {
+        let asked = full_screen_window("Trailer");
+        assert_eq!(asked.fullscreen, Some(true));
+        assert_eq!(asked.resizable, None);
+    }
+
+    /// Two clicks at `at` without a move of the mouse: clicks and double clicks seen.
+    fn double_click(at: Pos2, fullscreen: bool) -> (u32, u32) {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(2560.0, 1440.0));
+        let (mut one, mut two) = (0, 0);
+        let mut frame = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                let area = ui.interact(screen, Id::unique("video"), Sense::click());
+                let (clicked, double) = clicks(ui, screen, &area, fullscreen);
+                one += clicked as u32;
+                two += double as u32;
+            })
+            .textures_delta
+            .clear();
+        };
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(0.0, vec![egui::Event::PointerMoved(at)]);
+        for (i, pressed) in [true, false, true, false].into_iter().enumerate() {
+            frame(0.1 + i as f64 * 0.05, vec![button(pressed)]);
+        }
+        frame(1.0, Vec::new());
+        (one, two)
+    }
+
+    #[test]
+    fn full_screen_takes_clicks_before_the_mouse_moves() {
+        let (inside, before) = (pos2(180.0, 480.0), pos2(-217.5, 182.5));
+        assert_eq!(double_click(inside, true), (2, 1));
+        assert_eq!(double_click(before, true), (2, 1), "where Hyprland says the pointer is");
+        assert_eq!(double_click(inside, false), (2, 1));
+        assert_eq!(double_click(before, false), (0, 0), "beside a video on a page");
     }
 }
