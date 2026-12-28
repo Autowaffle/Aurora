@@ -325,7 +325,6 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
 
     // Run blocking manifest validation, existing-file SHA-1 checking, and `.sirpart`
     // preallocation on a blocking thread so tokio's async workers stay responsive.
-    #[cfg_attr(not(unix), allow(unused_variables))] // Only the links ask for `owner` again.
     let (jobs, owner, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
         let dir = dir_buf.as_path();
         let mut report = Report::default();
@@ -594,8 +593,8 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         let mut removed = 0usize;
         for job in &jobs {
             if let Some(old) = &job.old {
-                let keep: std::collections::HashSet<String> = job.manifest.files.iter().map(|f| key_of(&f.name)).collect();
-                for f in old.files.iter().filter(|f| !f.directory && !keep.contains(&key_of(&f.name))) {
+                // A different depot may now own the file.
+                for f in old.files.iter().filter(|f| !f.directory && !owner.contains_key(&key_of(&f.name))) {
                     removed += usize::from(remove_entry(dir, f));
                 }
             }
@@ -894,6 +893,27 @@ mod security_tests {
             install_script: false,
             link: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_an_update_moves_to_another_depot_stays() {
+        let root = std::env::temp_dir().join(format!("sir-moved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let manifest = |depot, gid, names: &[&str]| Manifest { depot, gid, files: names.iter().map(|n| empty_file(n)).collect(), ..Default::default() };
+        let old = [manifest(1, 1, &["a.pak", "gone.pak"]), manifest(2, 1, &["b.pak"])];
+        // The depot that gets the file comes before the one that had it, and after it.
+        for (name, new) in [("after", [manifest(1, 2, &[]), manifest(2, 2, &["a.pak", "b.pak"])]), ("before", [manifest(1, 2, &["b.pak", "a.pak"]), manifest(2, 2, &[])])] {
+            let dir = root.join(name);
+            let run = async |new: &[Manifest; 2], old: Option<&[Manifest; 2]>| {
+                let jobs = (0..2).map(|i| DepotJob { depot: new[i].depot, manifest: new[i].clone(), key: vec![0; 32], old: old.map(|o| o[i].clone()) });
+                install(Arc::new(Cdn::new(vec![])), &dir, jobs.collect(), Arc::new(Progress::default())).await.unwrap().removed
+            };
+            run(&old, None).await;
+            assert_eq!(run(&new, Some(&old)).await, 1, "{name}");
+            let there: Vec<String> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase()).collect();
+            assert!(there.contains(&"a.pak".into()) && there.contains(&"b.pak".into()) && !there.contains(&"gone.pak".into()), "{name}: {there:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
