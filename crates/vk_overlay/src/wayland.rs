@@ -8,6 +8,13 @@
 //! While the overlay is open a see-through surface lies over the game and
 //! takes the mouse. Wayland has no way to take the keyboard from a game's own
 //! window, so the game hears keys too.
+//!
+//! The game's connection is shared with code that doesn't know about this
+//! layer. Compositors name a client's outputs in events on its surfaces
+//! (`wl_surface.enter`), so an output bound here would reach the game's own
+//! handlers, and one that takes it for its own writes into our memory and
+//! crashes the game later. Outputs are only ever bound on a connection of the
+//! layer's own.
 
 use crate::input::{HeldInputs, keysym_to_vk, push_event};
 use crate::net::shared;
@@ -94,6 +101,8 @@ static XDG_MANAGER: Interface = Interface {
 
 /// What's used of libwayland-client and libxkbcommon.
 struct Lib {
+    connect: unsafe extern "C" fn(*const c_char) -> Proxy,
+    disconnect: unsafe extern "C" fn(Proxy),
     create_queue: unsafe extern "C" fn(Proxy) -> *mut c_void,
     destroy_queue: unsafe extern "C" fn(*mut c_void),
     create_wrapper: unsafe extern "C" fn(Proxy) -> Proxy,
@@ -104,6 +113,7 @@ struct Lib {
     destroy: unsafe extern "C" fn(Proxy),
     version: unsafe extern "C" fn(Proxy) -> u32,
     roundtrip: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
+    roundtrip_default: unsafe extern "C" fn(Proxy) -> c_int,
     dispatch_pending: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
     flush: unsafe extern "C" fn(Proxy) -> c_int,
     registry: *const c_void,
@@ -152,6 +162,8 @@ impl Lib {
         }
         unsafe {
             Some(Lib {
+                connect: symbol(wl, c"wl_display_connect")?,
+                disconnect: symbol(wl, c"wl_display_disconnect")?,
                 create_queue: symbol(wl, c"wl_display_create_queue")?,
                 destroy_queue: symbol(wl, c"wl_event_queue_destroy")?,
                 create_wrapper: symbol(wl, c"wl_proxy_create_wrapper")?,
@@ -162,6 +174,7 @@ impl Lib {
                 destroy: symbol(wl, c"wl_proxy_destroy")?,
                 version: symbol(wl, c"wl_proxy_get_version")?,
                 roundtrip: symbol(wl, c"wl_display_roundtrip_queue")?,
+                roundtrip_default: symbol(wl, c"wl_display_roundtrip")?,
                 dispatch_pending: symbol(wl, c"wl_display_dispatch_queue_pending")?,
                 flush: symbol(wl, c"wl_display_flush")?,
                 registry: symbol(wl, c"wl_registry_interface")?,
@@ -207,25 +220,65 @@ impl Lib {
     }
 }
 
+#[derive(Default)]
 struct Output {
-    name: u32,
-    proxy: Proxy,
-    xdg: Proxy,
+    proxy: usize,
+    xdg: usize,
     pixels: (i32, i32),
     logical: (i32, i32),
-}
-
-impl Output {
-    /// Buffer pixels per surface unit.
-    fn scale(&self) -> f32 {
-        scale_of(self.pixels, self.logical)
-    }
 }
 
 /// Outputs can be rotated, so the long sides are compared.
 fn scale_of(pixels: (i32, i32), logical: (i32, i32)) -> f32 {
     let (pixels, logical) = (pixels.0.max(pixels.1), logical.0.max(logical.1));
     if pixels > 0 && logical > 0 { pixels as f32 / logical as f32 } else { 1.0 }
+}
+
+/// What a connection of the layer's own is told about the outputs.
+struct Outputs {
+    lib: &'static Lib,
+    manager: Proxy,
+    /// Boxed: the listeners hold a pointer to each one.
+    #[allow(clippy::vec_box)]
+    list: Vec<Box<Output>>,
+}
+
+/// Buffer pixels per surface unit on the desktop, or 1 if it can't be told.
+unsafe fn desktop_scale(lib: &'static Lib) -> f32 {
+    unsafe {
+        let display = (lib.connect)(ptr::null());
+        if display.is_null() {
+            return 1.0;
+        }
+        let mut outputs = Outputs { lib, manager: ptr::null_mut(), list: Vec::new() };
+        let registry = lib.make(display, 1, lib.registry);
+        (lib.add_listener)(registry, (&raw const OUTPUTS).cast(), (&raw mut outputs).cast());
+        // The outputs, then their sizes in pixels and as surfaces measure them.
+        if (lib.roundtrip_default)(display) >= 0 {
+            for output in &mut outputs.list {
+                if outputs.manager.is_null() {
+                    break;
+                }
+                let xdg = (lib.marshal)(outputs.manager, 1, (&raw const XDG_OUTPUT).cast(), (lib.version)(outputs.manager), 0, ptr::null_mut::<c_void>(), output.proxy as Proxy);
+                output.xdg = xdg as usize;
+                (lib.add_listener)(xdg, (&raw const XDG).cast(), (&mut **output as *mut Output).cast());
+            }
+            (lib.roundtrip_default)(display);
+        }
+        let scale = outputs.list.first().map_or(1.0, |o| scale_of(o.pixels, o.logical));
+        for output in &outputs.list {
+            if output.xdg != 0 {
+                (lib.destroy)(output.xdg as Proxy);
+            }
+            (lib.destroy)(output.proxy as Proxy);
+        }
+        if !outputs.manager.is_null() {
+            (lib.destroy)(outputs.manager);
+        }
+        (lib.destroy)(registry);
+        (lib.disconnect)(display);
+        scale
+    }
 }
 
 /// The surface over the game while the overlay is open.
@@ -255,10 +308,8 @@ struct Window {
     compositor: Proxy,
     subcompositor: Proxy,
     shm: Proxy,
-    xdg_manager: Proxy,
-    /// Boxed: the listeners hold a pointer to each one.
-    #[allow(clippy::vec_box)]
-    outputs: Vec<Box<Output>>,
+    /// Buffer pixels per surface unit, as of when the overlay last opened.
+    scale: f32,
     xkb: *mut c_void,
     keymap: *mut c_void,
     state: *mut c_void,
@@ -341,8 +392,7 @@ impl Window {
             compositor: ptr::null_mut(),
             subcompositor: ptr::null_mut(),
             shm: ptr::null_mut(),
-            xdg_manager: ptr::null_mut(),
-            outputs: Vec::new(),
+            scale: 1.0,
             xkb: unsafe { (lib.xkb_context_new)(0) },
             keymap: ptr::null_mut(),
             state: ptr::null_mut(),
@@ -369,7 +419,7 @@ impl Window {
             }
             let data: *mut Window = &mut *w;
             (lib.add_listener)(w.registry, (&raw const REGISTRY).cast(), data.cast());
-            // Globals, then the seat's devices and the outputs, then their details.
+            // Globals, then the seat's devices, then their details.
             for _ in 0..3 {
                 if (lib.roundtrip)(display, queue) < 0 {
                     return None;
@@ -433,14 +483,9 @@ impl Window {
         }
     }
 
-    fn scale(&self) -> f32 {
-        self.outputs.first().map_or(1.0, |o| o.scale())
-    }
-
     /// Surface units to the game's buffer pixels.
     fn position(&self, at: (f32, f32)) -> (f32, f32) {
-        let scale = self.scale();
-        (at.0 * scale, at.1 * scale)
+        (at.0 * self.scale, at.1 * self.scale)
     }
 
     unsafe fn raise_shield(&mut self) {
@@ -455,6 +500,7 @@ impl Window {
         let lib = self.lib;
         let (w, h) = (size.0.min(16384) as i32, size.1.min(16384) as i32);
         unsafe {
+            self.scale = desktop_scale(lib);
             // All zeroes: fully transparent.
             let fd = memfd_create(c"water-overlay".as_ptr(), 1);
             if fd < 0 {
@@ -475,7 +521,7 @@ impl Window {
             (lib.marshal)(subsurface, 5, ptr::null(), 1, 0);
             // Only the game's part of the screen takes the mouse.
             let region = lib.make(self.compositor, 1, lib.region);
-            let scale = self.scale();
+            let scale = self.scale;
             (lib.marshal)(region, 1, ptr::null(), 1, 0, 0i32, 0i32, (w as f32 / scale) as i32, (h as f32 / scale) as i32);
             let version = (lib.version)(surface);
             (lib.marshal)(surface, 5, ptr::null(), version, 0, region);
@@ -579,15 +625,6 @@ impl Drop for Window {
             if !self.seat.is_null() {
                 if (lib.version)(self.seat) >= 5 { lib.end(self.seat, 3) } else { (lib.destroy)(self.seat) }
             }
-            for output in &self.outputs {
-                if !output.xdg.is_null() {
-                    lib.end(output.xdg, 0);
-                }
-                (lib.destroy)(output.proxy);
-            }
-            if !self.xdg_manager.is_null() {
-                lib.end(self.xdg_manager, 0);
-            }
             if !self.subcompositor.is_null() {
                 lib.end(self.subcompositor, 0);
             }
@@ -646,36 +683,30 @@ unsafe extern "C" fn global(data: *mut c_void, registry: Proxy, name: u32, inter
         b"wl_compositor" => w.compositor = bind(lib.compositor, version.min(4)),
         b"wl_subcompositor" => w.subcompositor = bind(lib.subcompositor, 1),
         b"wl_shm" => w.shm = bind(lib.shm, 1),
-        b"wl_output" => {
-            let proxy = bind(lib.output, version.min(2));
-            let mut output = Box::new(Output { name, proxy, xdg: ptr::null_mut(), pixels: (0, 0), logical: (0, 0) });
-            unsafe { (lib.add_listener)(proxy, (&raw const OUTPUT).cast(), (&mut *output as *mut Output).cast()) };
-            w.outputs.push(output);
-        }
-        b"zxdg_output_manager_v1" => w.xdg_manager = bind((&raw const XDG_MANAGER).cast(), version.min(3)),
         _ => {}
-    }
-    if !w.xdg_manager.is_null() {
-        for output in w.outputs.iter_mut().filter(|o| o.xdg.is_null()) {
-            let manager = w.xdg_manager;
-            output.xdg = unsafe {
-                (lib.marshal)(manager, 1, (&raw const XDG_OUTPUT).cast(), (lib.version)(manager), 0, ptr::null_mut::<c_void>(), output.proxy)
-            };
-            unsafe { (lib.add_listener)(output.xdg, (&raw const XDG).cast(), (&mut **output as *mut Output).cast()) };
-        }
     }
 }
 
-unsafe extern "C" fn global_remove(data: *mut c_void, _: Proxy, name: u32) {
-    let w = unsafe { me(data) };
-    if let Some(at) = w.outputs.iter().position(|o| o.name == name) {
-        let output = w.outputs.remove(at);
-        unsafe {
-            if !output.xdg.is_null() {
-                w.lib.end(output.xdg, 0);
-            }
-            (w.lib.destroy)(output.proxy);
+unsafe extern "C" fn global_remove(_: *mut c_void, _: Proxy, _: u32) {}
+
+static OUTPUTS: RegistryListener = RegistryListener { global: output_global, global_remove };
+
+/// The registry of the layer's own connection: outputs only.
+unsafe extern "C" fn output_global(data: *mut c_void, registry: Proxy, name: u32, interface: *const c_char, version: u32) {
+    let outputs = unsafe { &mut *data.cast::<Outputs>() };
+    let lib = outputs.lib;
+    let bind = |kind: *const c_void, version: u32| unsafe {
+        (lib.marshal)(registry, 0, kind, version, 0, name, interface, version, ptr::null_mut::<c_void>())
+    };
+    match unsafe { CStr::from_ptr(interface) }.to_bytes() {
+        b"wl_output" => {
+            let proxy = bind(lib.output, version.min(2));
+            let mut output = Box::new(Output { proxy: proxy as usize, ..Output::default() });
+            unsafe { (lib.add_listener)(proxy, (&raw const OUTPUT).cast(), (&mut *output as *mut Output).cast()) };
+            outputs.list.push(output);
         }
+        b"zxdg_output_manager_v1" => outputs.manager = bind((&raw const XDG_MANAGER).cast(), version.min(3)),
+        _ => {}
     }
 }
 
