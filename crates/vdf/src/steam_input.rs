@@ -12,12 +12,19 @@ use std::time::Duration;
 
 const FULL_SCALE: f32 = 32767.0;
 /// How long a one-shot activator (tap, start press, release) holds its output.
-/// Long enough for a game polling at 30 Hz to see it.
-const PULSE: Duration = Duration::from_millis(40);
+/// Measured from Steam, and long enough for a game polling at 30 Hz to see it.
+const PULSE: Duration = Duration::from_millis(34);
 /// How often turbo repeats where the layout doesn't say.
 const REPEAT: Duration = Duration::from_millis(100);
-const TRIGGER_FULL_PULL: f32 = 0.9;
-const TRIGGER_SOFT_PULL: f32 = 10000.0 / FULL_SCALE;
+/// Where a trigger's full and soft pull start where a layout doesn't say, and
+/// where a soft pull lets go, as a share of where it started. Measured.
+const TRIGGER_FULL_PULL: f32 = 0.945;
+const TRIGGER_SOFT_PULL: f32 = 0.38;
+const TRIGGER_RELEASE: f32 = 0.6;
+/// How long a long and a double press take where a layout doesn't say. The
+/// double press counts from the first press. Measured.
+const LONG_PRESS: Duration = Duration::from_millis(450);
+const DOUBLE_PRESS: Duration = Duration::from_millis(193);
 const STICK_EDGE: f32 = 25000.0 / FULL_SCALE;
 const DIRECTION_DEADZONE: f32 = 10000.0 / FULL_SCALE;
 /// Mouse speed of a fully deflected stick at 100% sensitivity, in pixels per second.
@@ -839,9 +846,9 @@ impl References<'_> {
             }),
             "start_press" => Press::Start,
             "release" => Press::Release,
-            "long_press" => Press::Long(settings.millis("long_press_time").unwrap_or(Duration::from_millis(500))),
+            "long_press" => Press::Long(settings.millis("long_press_time").unwrap_or(LONG_PRESS)),
             "double_press" => Press::Double(settings.millis("double_tap_time")
-                .or_else(|| settings.millis("doubetap_max_duration")).unwrap_or(Duration::from_millis(300))),
+                .or_else(|| settings.millis("doubetap_max_duration")).unwrap_or(DOUBLE_PRESS)),
             "chord" => match settings.text("gyro_ratchet_button_mask").and_then(|m| m.parse().ok()).filter(|m| *m != 0) {
                 Some(mask) => Press::Chord { mask, all: settings.flag("gyro_ratchet_button_requireany_or_all") },
                 None => {
@@ -1229,15 +1236,15 @@ impl Analog {
 
 // ------------------------------------------------------------------ trigger styles
 
-/// How long a pull has to reach the end to count as the full pull alone, for
-/// hip fire aggressive, normal, relaxed and exclusive. Estimates: Steam does
-/// not publish them and they are not measured yet.
+/// How long after the soft pull point a pull has to reach the end to count as
+/// the full pull alone, for hip fire aggressive, normal, relaxed and
+/// exclusive. The first three are measured; exclusive is taken to be as normal.
 const HIP_FIRE: [Duration; 4] =
-    [Duration::from_millis(100), Duration::from_millis(200), Duration::from_millis(350), Duration::from_millis(200)];
+    [Duration::from_millis(43), Duration::from_millis(76), Duration::from_millis(106), Duration::from_millis(76)];
 /// How far a hair trigger has to turn around. An estimate until measured.
 const HAIR_TRAVEL: f32 = 0.05;
-/// Where a soft press fires when the layout doesn't say. An estimate until measured.
-const SOFT_PRESS_THRESHOLD: f32 = TRIGGER_SOFT_PULL;
+/// Where a soft press fires when the layout doesn't say. Measured.
+const SOFT_PRESS_THRESHOLD: f32 = 0.1;
 
 /// What a trigger's two presses follow: `adaptive_threshold` in the layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1275,8 +1282,14 @@ struct Pull {
 impl Pull {
     fn step(&mut self, style: TriggerStyle, value: f32, threshold: f32, now: Duration) -> (bool, bool) {
         let full = value >= TRIGGER_FULL_PULL;
-        // Don't flicker on the threshold.
-        let past = value >= if self.soft || self.since.is_some() { threshold - 0.02 } else { threshold }.max(0.01);
+        // Don't flicker on the threshold. Hair trigger and hip fire let go well
+        // below it, as measured.
+        let release = match style {
+            TriggerStyle::Simple => threshold - 0.02,
+            _ => threshold * TRIGGER_RELEASE,
+        };
+        let held = self.soft || self.skipped || self.since.is_some() || self.turn.is_some();
+        let past = value >= if held { release } else { threshold }.max(0.01);
         match style {
             TriggerStyle::Simple => self.soft = past,
             TriggerStyle::Hair => match self.turn {
