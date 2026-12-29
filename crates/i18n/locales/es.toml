@@ -2832,3 +2832,8 @@
 "Width" = "Ancho"
 "Height" = "Alto"
 "Center the cursor when this comes on" = "Centrar el cursor al activarse"
+
+# Search suggestions
+"Recent searches" = "Búsquedas recientes"
+"Loading suggestions…" = "Cargando sugerencias…"
+"Search for a game…" = "Buscar un juego…"

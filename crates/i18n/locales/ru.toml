@@ -2939,3 +2939,8 @@
 "Width" = "Ширина"
 "Height" = "Высота"
 "Center the cursor when this comes on" = "Центрировать курсор при включении"
+
+# Search suggestions
+"Recent searches" = "Недавние запросы"
+"Loading suggestions…" = "Загрузка подсказок…"
+"Search for a game…" = "Поиск игры…"

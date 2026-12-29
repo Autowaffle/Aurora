@@ -2830,3 +2830,8 @@
 "Width" = "宽度"
 "Height" = "高度"
 "Center the cursor when this comes on" = "启用时将光标居中"
+
+# Search suggestions
+"Recent searches" = "最近搜索"
+"Loading suggestions…" = "正在加载建议…"
+"Search for a game…" = "搜索游戏…"
