@@ -913,11 +913,7 @@ impl Layout {
             "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
             _ => false,
         };
-        if !known {
-            return Some(format!("mode \"{mode}\" on {}", source.label()));
-        }
-        (mode == "trigger" && group.settings.number("adaptive_threshold").is_some_and(|v| v >= 2.0))
-            .then(|| "hip fire trigger styles".into())
+        (!known).then(|| format!("mode \"{mode}\" on {}", source.label()))
     }
 
     fn analog(&self, source: Source, group: usize, settings: &Settings) -> Analog {
@@ -974,6 +970,82 @@ impl Layout {
 impl Analog {
     fn moves_mouse(self) -> bool {
         matches!(self, Self::StickMouse(..) | Self::PadMouse(_) | Self::GyroMouse(_))
+    }
+}
+
+// ------------------------------------------------------------------ trigger styles
+
+/// How long a pull has to reach the end to count as the full pull alone, for
+/// hip fire aggressive, normal, relaxed and exclusive. Estimates: Steam does
+/// not publish them and they are not measured yet.
+const HIP_FIRE: [Duration; 4] =
+    [Duration::from_millis(100), Duration::from_millis(200), Duration::from_millis(350), Duration::from_millis(200)];
+/// How far a hair trigger has to turn around. An estimate until measured.
+const HAIR_TRAVEL: f32 = 0.05;
+
+/// What a trigger's two presses follow: `adaptive_threshold` in the layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum TriggerStyle {
+    #[default]
+    Simple,
+    Hair,
+    HipFire { window: Duration, exclusive: bool },
+}
+
+impl TriggerStyle {
+    fn from_settings(settings: &Settings) -> Self {
+        match settings.number("adaptive_threshold").map(|v| v as i32) {
+            Some(1) => Self::Hair,
+            Some(n @ 2..=5) => Self::HipFire { window: HIP_FIRE[(n - 2) as usize], exclusive: n == 5 },
+            _ => Self::Simple,
+        }
+    }
+}
+
+/// One trigger's soft and full pull.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pull {
+    soft: bool,
+    /// Hip fire: when the soft pull point was passed, while it is still open which press this is.
+    since: Option<Duration>,
+    /// Hip fire: the end came first, so the soft pull stays quiet until the trigger is let go.
+    skipped: bool,
+    /// Hip fire: a pull let go again before it was decided still taps the soft pull.
+    tap_until: Option<Duration>,
+    /// Hair trigger, past the soft pull point: the furthest point since it last turned around.
+    turn: Option<f32>,
+}
+
+impl Pull {
+    fn step(&mut self, style: TriggerStyle, value: f32, threshold: f32, now: Duration) -> (bool, bool) {
+        let full = value >= TRIGGER_FULL_PULL;
+        // Don't flicker on the threshold.
+        let past = value >= if self.soft || self.since.is_some() { threshold - 0.02 } else { threshold }.max(0.01);
+        match style {
+            TriggerStyle::Simple => self.soft = past,
+            TriggerStyle::Hair => match self.turn {
+                _ if !past => (self.soft, self.turn) = (false, None),
+                None => (self.soft, self.turn) = (true, Some(value)),
+                Some(turn) if self.soft && value <= turn - HAIR_TRAVEL => (self.soft, self.turn) = (false, Some(value)),
+                Some(turn) if !self.soft && value >= turn + HAIR_TRAVEL => (self.soft, self.turn) = (true, Some(value)),
+                Some(turn) => self.turn = Some(if self.soft { turn.max(value) } else { turn.min(value) }),
+            },
+            TriggerStyle::HipFire { window, exclusive } => {
+                if !past {
+                    if self.since.take().is_some() {
+                        self.tap_until = Some(now + PULSE);
+                    }
+                    (self.soft, self.skipped) = (false, false);
+                } else if full && !self.soft {
+                    (self.skipped, self.since) = (true, None);
+                } else if !self.soft && !self.skipped && now - *self.since.get_or_insert(now) >= window {
+                    (self.soft, self.since) = (true, None);
+                }
+                self.tap_until = self.tap_until.filter(|end| now < *end);
+                return (self.soft || self.tap_until.is_some(), full && !(exclusive && self.soft));
+            }
+        }
+        (self.soft, full)
     }
 }
 
@@ -1144,6 +1216,7 @@ pub struct Engine {
     view: HashMap<Source, SourceView>,
     states: Vec<BindingState>,
     slots: HashMap<(Source, Input), Slot>,
+    pulls: [Pull; 2],
     last_step: Option<Duration>,
     last_touch: HashMap<Source, [f32; 2]>,
     gyro_button: bool,
@@ -1161,6 +1234,7 @@ impl Engine {
             shifts: Vec::new(),
             view: HashMap::new(),
             slots: HashMap::new(),
+            pulls: Default::default(),
             last_step: None,
             last_touch: HashMap::new(),
             gyro_button: false,
@@ -1306,8 +1380,20 @@ impl Engine {
         let binding = |view: &HashMap<Source, SourceView>, source, input| {
             view.get(&source)?.inputs.iter().find(|(i, _)| *i == input).map(|(_, b)| *b)
         };
+        let pulls: [(bool, bool); 2] = std::array::from_fn(|side| {
+            let source = [Source::LeftTrigger, Source::RightTrigger][side];
+            let (style, threshold) = self.view.get(&source).map_or((TriggerStyle::Simple, TRIGGER_SOFT_PULL), |view| {
+                let radius = view.settings.number("edge_binding_radius").map_or(TRIGGER_SOFT_PULL, |v| v / FULL_SCALE);
+                (TriggerStyle::from_settings(&view.settings), radius)
+            });
+            self.pulls[side].step(style, pad.triggers[side], threshold, now)
+        });
         for &(source, input) in BUTTONS {
-            let down = pad.pressed(source, input);
+            // A trigger's full pull follows its style.
+            let down = match source.trigger_side() {
+                Some(side) if input == Input::Click => pulls[side].1,
+                _ => pad.pressed(source, input),
+            };
             let slot = self.slots.entry((source, input)).or_default();
             if down && !slot.down {
                 slot.owner = binding(&self.view, source, input);
@@ -1326,8 +1412,11 @@ impl Engine {
         for (&source, view) in &self.view {
             for &(input, binding) in view.inputs.iter().filter(|(input, _)| analog_inputs(source, *input)) {
                 let slot = self.slots.entry((source, input)).or_default();
-                slot.down = self.layout.cut.contains(&(source, input)) && is_past(pad.vector(source), input, 0.5)
-                    || !self.layout.cut.contains(&(source, input)) && view.pressed(pad, source, input, slot.down, now);
+                slot.down = match source.trigger_side() {
+                    Some(side) => input == Input::Edge && pulls[side].0,
+                    None if self.layout.cut.contains(&(source, input)) => is_past(pad.vector(source), input, 0.5),
+                    None => view.pressed(pad, source, input, slot.down, now),
+                };
                 slot.owner = slot.down.then_some(binding);
             }
         }
@@ -1450,9 +1539,6 @@ impl SourceView {
         // Don't flicker on the threshold.
         let slack = if was_down { 0.02 } else { 0.0 };
         let radius = |key, default: f32| self.settings.number(key).map_or(default, |v| v / FULL_SCALE);
-        if let Some(side) = source.trigger_side() {
-            return input == Input::Edge && pad.triggers[side] >= (radius("edge_binding_radius", TRIGGER_SOFT_PULL) - slack).max(0.01);
-        }
         let v = pad.vector(source);
         let distance = v[0].hypot(v[1]);
         if input == Input::Edge {

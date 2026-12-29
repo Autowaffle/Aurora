@@ -351,3 +351,56 @@ fn names_what_it_cannot_do() {
     // The inactive flick stick isn't missed.
     assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action SCREENSHOT\"", "mode \"radial_menu\" on the left trackpad"]);
 }
+
+/// A right trigger whose soft pull is X and whose full pull is Y.
+fn two_stage(style: u8) -> Rig {
+    let input = |name, button| format!(r#""{name}" {{ "activators" {{ "Full_Press" {{ "bindings" {{ "binding" "xinput_button {button}" }} }} }} }}"#);
+    Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "trigger" "inputs" {{ {} {} }}
+        "settings" {{ "adaptive_threshold" "{style}" "output_trigger" "0" "edge_binding_radius" "8000" }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "right_trigger active" }} }} }}"#,
+        input("edge", "X"), input("click", "Y")))
+}
+
+fn pull(rig: &mut Rig, value: f32, ms: u64) -> u16 {
+    rig.hold(PadInput { triggers: [0.0, value], ..Default::default() }, ms).buttons
+}
+
+#[test]
+fn simple_and_hair_triggers() {
+    let mut rig = two_stage(0);
+    assert_eq!(pull(&mut rig, 0.2, 20), 0);
+    assert_eq!(pull(&mut rig, 0.6, 20), X);
+    assert_eq!(pull(&mut rig, 1.0, 20), X | Y);
+    // A simple threshold holds until the trigger is back past it.
+    assert_eq!(pull(&mut rig, 0.3, 20), X);
+    assert_eq!(pull(&mut rig, 0.0, 20), 0);
+
+    let mut rig = two_stage(1);
+    assert_eq!(pull(&mut rig, 0.6, 20), X);
+    // Letting off a little releases it, pulling again fires it, all above the threshold.
+    assert_eq!(pull(&mut rig, 0.5, 20), 0);
+    assert_eq!(pull(&mut rig, 0.45, 20), 0);
+    assert_eq!(pull(&mut rig, 0.55, 20), X);
+    assert_eq!(pull(&mut rig, 0.0, 20), 0);
+}
+
+#[test]
+fn hip_fire_skips_the_soft_pull_of_a_quick_pull() {
+    for style in [2, 3, 4, 5] {
+        let mut rig = two_stage(style);
+        assert_eq!(pull(&mut rig, 0.5, 20), 0, "undecided");
+        assert_eq!(pull(&mut rig, 1.0, 500), Y, "style {style}");
+        // Easing off afterwards doesn't bring the soft pull back.
+        assert_eq!(pull(&mut rig, 0.5, 500), 0);
+        assert_eq!(pull(&mut rig, 0.0, 20), 0);
+        // A slow pull sends the soft one first.
+        assert_eq!(pull(&mut rig, 0.5, 500), X);
+        // Exclusive: the full pull is then shut out.
+        assert_eq!(pull(&mut rig, 1.0, 20), if style == 5 { X } else { X | Y });
+        assert_eq!(pull(&mut rig, 0.0, 100), 0);
+        // Let go before it was decided, the soft pull is tapped.
+        assert_eq!(pull(&mut rig, 0.5, 20), 0);
+        assert_eq!(pull(&mut rig, 0.0, 20), X);
+        assert_eq!(pull(&mut rig, 0.0, 100), 0);
+    }
+}
