@@ -1186,6 +1186,18 @@ impl Pull {
 const FLICK_DOTS: f32 = 6000.0;
 const FLICK_START: f32 = 0.9;
 const FLICK_TIME: f32 = 0.1;
+/// The flick at the lowest "tightness"; at the highest it is instant. Halfway
+/// is [`FLICK_TIME`].
+const FLICK_TIME_SMOOTHEST: f32 = 0.2;
+/// How fast a flick goes with the stick only just past where it starts, as a
+/// share of its full rate at the outer deadzone.
+const FLICK_SLOWEST: f32 = 0.5;
+/// How long sweeping is smoothed over at the lowest "sweep tightness", in seconds.
+const SWEEP_SMOOTHING: f32 = 0.1;
+/// Saved units in a degree of the front angle, and in a stick travel a second
+/// of the release dampening speed. Estimates: Steam's screen shows both scaled.
+const FRONT_ANGLE_UNITS: f32 = 10.0;
+const DAMPENING_UNITS: f32 = 10.0;
 
 /// A flick stick's settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1193,8 +1205,18 @@ struct FlickStick {
     pixels_per_degree: f32,
     sweep: f32,
     start: f32,
-    /// Pushed this close to straight ahead, in degrees, there is no flick.
+    /// Where the flick reaches its full rate, if the layout says.
+    full_rate: Option<f32>,
+    /// How long a flick takes, in seconds.
+    time: f32,
+    /// Flicks land on multiples of this many degrees; 0 leaves them alone.
+    snap: f32,
+    /// Pushed this close to straight ahead, in degrees to either side, there is no flick.
     forward: f32,
+    /// How long sweeping is smoothed over, in seconds.
+    smoothing: f32,
+    /// Coming back this fast, in stick travel a second, the stick stops sweeping.
+    dampening: Option<f32>,
     on_awake: bool,
     rotation: f32,
     /// Into mouse movement up and down instead of sideways.
@@ -1205,16 +1227,40 @@ impl FlickStick {
     fn from_settings(settings: &Settings) -> Self {
         let sweep = settings.number("flickstick_sweep_sensitivity").unwrap_or(100.0).clamp(0.0, 1000.0) / 100.0;
         let sign = if settings.flag("invert_x") { -1.0 } else { 1.0 };
+        let snap_mode = settings.number("flickstick_snap_mode").map_or(0, |v| v as i32);
+        // Only "forward only" has a front angle. The angle is the whole wedge.
+        let forward = match snap_mode {
+            5 => settings.number("flickstick_forward_deadzone_angle").unwrap_or(0.0) / FRONT_ANGLE_UNITS / 2.0,
+            _ => 0.0,
+        };
+        let tightness = |key| settings.number(key).map(|v| 1.0 - (v / 100.0).clamp(0.0, 1.0));
         Self {
+            full_rate: settings.number("deadzone_outer_radius").map(|v| (v / FULL_SCALE).clamp(0.0, 1.0)),
+            time: tightness("flickstick_snap_tightness").map_or(FLICK_TIME, |loose| loose * FLICK_TIME_SMOOTHEST),
+            snap: match snap_mode {
+                1 => 180.0,
+                2 => 90.0,
+                3 => 60.0,
+                4 => 45.0,
+                _ => 0.0,
+            },
+            forward,
+            smoothing: tightness("flickstick_sweep_tightness").map_or(0.0, |loose| loose * SWEEP_SMOOTHING),
+            dampening: settings.number("flickstick_depression_speed").map(|v| v / DAMPENING_UNITS).filter(|v| *v > 0.0),
             pixels_per_degree: sign * settings.number("flickstick_rotation_sensitivity").unwrap_or(FLICK_DOTS) / 360.0,
             sweep,
             start: settings.number("deadzone_inner_radius").map_or(FLICK_START, |v| (v / FULL_SCALE).clamp(0.05, 1.0)),
-            forward: settings.number("flickstick_forward_deadzone_angle").unwrap_or(0.0),
             on_awake: settings.flag("flickstick_allow_flick_on_awake"),
-            rotation: settings.number("rotation").unwrap_or(0.0),
+            rotation: rotation(settings),
             vertical: settings.number("output_axis") == Some(0.0),
         }
     }
+}
+
+/// How far a layout turns a stick or pad, in degrees clockwise. Steam's screen
+/// names the setting `rotation_2`; layouts save `rotation`.
+fn rotation(settings: &Settings) -> f32 {
+    settings.number("rotation").or_else(|| settings.number("rotation_2")).unwrap_or(0.0)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1226,27 +1272,43 @@ struct Flick {
     /// What is left of the flick, and how fast it goes, in degrees.
     left: f32,
     speed: f32,
+    /// Sweeping still being smoothed out, in degrees.
+    sweeping: f32,
+    /// How far out the stick was.
+    radius: f32,
 }
 
 impl Flick {
     /// The degrees to turn in this step.
     fn step(&mut self, stick: &FlickStick, [x, y]: [f32; 2], seconds: f32) -> f32 {
         let wrap = |degrees: f32| (degrees + 180.0).rem_euclid(360.0) - 180.0;
-        let out = x.hypot(y) >= if self.angle.is_some() { stick.start - 0.02 } else { stick.start };
+        let radius = x.hypot(y);
+        let out = radius >= if self.angle.is_some() { stick.start - 0.02 } else { stick.start };
         let angle = wrap(x.atan2(y).to_degrees() - stick.rotation);
-        let mut turn = 0.0;
         match (out, self.angle) {
-            (true, Some(last)) => turn = wrap(angle - last) * stick.sweep,
+            (true, Some(last)) => {
+                let inward = if seconds > 0.0 { (self.radius - radius) / seconds } else { 0.0 };
+                let kept = stick.dampening.map_or(1.0, |full| 1.0 - (inward / full).clamp(0.0, 1.0));
+                self.sweeping += wrap(angle - last) * stick.sweep * kept;
+            }
             (true, None) if (self.rested || stick.on_awake) && angle.abs() > stick.forward => {
-                (self.left, self.speed) = (angle, angle.abs() / FLICK_TIME);
+                let target = if stick.snap > 0.0 { (angle / stick.snap).round() * stick.snap } else { angle };
+                (self.left, self.speed) = (target, target.abs() / stick.time.max(0.001));
             }
             _ => {}
         }
         self.angle = out.then_some(angle);
+        self.radius = radius;
         self.rested |= !out;
-        let flick = self.left.abs().min(self.speed * seconds).copysign(self.left);
+        let rate = stick.full_rate.filter(|full| *full > stick.start).map_or(1.0, |full| {
+            FLICK_SLOWEST + (1.0 - FLICK_SLOWEST) * ((radius - stick.start) / (full - stick.start)).clamp(0.0, 1.0)
+        });
+        let flick = self.left.abs().min(self.speed * rate * seconds).copysign(self.left);
         self.left -= flick;
-        turn + flick
+        let share = if stick.smoothing > 0.0 { 1.0 - (-seconds / stick.smoothing).exp() } else { 1.0 };
+        let sweep = self.sweeping * share;
+        self.sweeping -= sweep;
+        sweep + flick
     }
 }
 
