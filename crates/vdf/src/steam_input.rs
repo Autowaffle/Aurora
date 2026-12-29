@@ -95,6 +95,9 @@ pub enum MenuKind {
     /// A touch menu's grid.
     Grid,
     Hotbar,
+    /// The on-screen keyboard: rows of ten, then five keys twice as wide
+    /// ([`KEYBOARD_SPECIAL`]).
+    Keyboard,
 }
 
 /// An on-screen menu, for the client to draw.
@@ -1226,6 +1229,104 @@ impl Flick {
     }
 }
 
+// ------------------------------------------------------------------ on-screen keyboard
+
+const KEYBOARD_ROWS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl;", "zxcvbnm,./"];
+/// The bottom row, named for the client to translate.
+pub const KEYBOARD_SPECIAL: [&str; 5] = ["Shift", "Space", "Backspace", "Enter", "Close"];
+
+fn virtual_key(c: char) -> u16 {
+    match c {
+        ';' => 0xba,
+        ',' => 0xbc,
+        '.' => 0xbe,
+        '/' => 0xbf,
+        _ => c.to_ascii_uppercase() as u16,
+    }
+}
+
+/// Typing with the controller while the game gets nothing.
+#[derive(Debug, Default)]
+struct Keyboard {
+    row: usize,
+    column: usize,
+    shift: bool,
+    /// The direction held, and when it moves again.
+    moving: Option<([i8; 2], Duration)>,
+    /// The key held down, and since when.
+    typing: Option<(u16, Duration)>,
+    before: u16,
+}
+
+impl Keyboard {
+    fn new(pad: &PadInput) -> Self {
+        // What opened it is still held, and is no key press.
+        Self { row: 2, column: 4, before: pad.buttons, ..Default::default() }
+    }
+
+    /// Returns false once it has been closed.
+    fn step(&mut self, pad: &PadInput, now: Duration, out: &mut PadOutput) -> bool {
+        let pressed = |control: Control| pad.buttons & control.button() != 0 && self.before & control.button() == 0;
+        let held = |control: Control| pad.buttons & control.button() != 0;
+        let axis = |plus: Control, minus: Control, stick: f32| {
+            i8::from(held(plus) || stick > 0.5) - i8::from(held(minus) || stick < -0.5)
+        };
+        let way = [axis(Control::Right, Control::Left, pad.left[0]), axis(Control::Down, Control::Up, -pad.left[1])];
+        match self.moving {
+            _ if way == [0, 0] => self.moving = None,
+            Some((last, again)) if last == way && now < again => {}
+            moving => {
+                let repeating = moving.is_some_and(|(last, _)| last == way);
+                self.moving = Some((way, now + Duration::from_millis(if repeating { 120 } else { 400 })));
+                self.row = (self.row as isize + way[1] as isize).rem_euclid(5) as usize;
+                // The bottom row's keys are two columns wide.
+                let step = if self.row == 4 && way[1] == 0 { 2 } else { 1 };
+                self.column = (self.column as isize + step * way[0] as isize).rem_euclid(10) as usize;
+            }
+        }
+        let close = pressed(Control::B) || pressed(Control::A) && self.row == 4 && self.column / 2 == 4;
+        if pressed(Control::A) && !close {
+            if self.row < 4 {
+                let c = KEYBOARD_ROWS[self.row].chars().nth(self.column).expect("ten to a row");
+                self.typing = Some((virtual_key(c), now));
+            } else if self.column / 2 == 0 {
+                self.shift = !self.shift;
+            } else {
+                self.typing = Some(([0x20, 0x08, 0x0d][self.column / 2 - 1], now));
+            }
+        } else if pressed(Control::X) {
+            self.typing = Some((0x08, now));
+        } else if pressed(Control::Y) {
+            self.typing = Some((0x20, now));
+        }
+        self.before = pad.buttons;
+        if let Some((key, since)) = self.typing {
+            let down = held(Control::A) || held(Control::X) || held(Control::Y) || now - since < PULSE;
+            if down {
+                // Shift has to be down before the key is.
+                if self.shift {
+                    out.keys.insert(0xa0);
+                }
+                if !self.shift || now - since >= Duration::from_millis(10) {
+                    out.keys.insert(key);
+                }
+            } else {
+                (self.typing, self.shift) = (None, false);
+            }
+        }
+        !close
+    }
+
+    fn menu(&self) -> Menu {
+        let items = KEYBOARD_ROWS.iter()
+            .flat_map(|row| row.chars().map(|c| if self.shift { c.to_ascii_uppercase() } else { c }.to_string()))
+            .chain(KEYBOARD_SPECIAL.iter().map(|key| key.to_string()))
+            .collect();
+        let selected = if self.row < 4 { self.row * 10 + self.column } else { 40 + self.column / 2 };
+        Menu { kind: MenuKind::Keyboard, items, selected: Some(selected), position: [0.5, 0.75], scale: 1.0, opacity: 0.95 }
+    }
+}
+
 // ------------------------------------------------------------------ on-screen menus
 
 /// How far a stick has to be out to point at something in a menu, and how long
@@ -1621,6 +1722,7 @@ pub struct Engine {
     wheels: HashMap<Source, Wheel>,
     flicks: HashMap<Source, Flick>,
     menus: HashMap<Source, MenuState>,
+    keyboard: Option<Keyboard>,
     last_step: Option<Duration>,
     last_touch: HashMap<Source, [f32; 2]>,
     gyro_button: bool,
@@ -1642,6 +1744,7 @@ impl Engine {
             wheels: HashMap::new(),
             flicks: HashMap::new(),
             menus: HashMap::new(),
+            keyboard: None,
             last_step: None,
             last_touch: HashMap::new(),
             gyro_button: false,
@@ -1714,6 +1817,15 @@ impl Engine {
         self.last_step = Some(now);
         let mut out = PadOutput::default();
 
+        if let Some(keyboard) = &mut self.keyboard {
+            let open = keyboard.step(pad, now, &mut out);
+            out.menu = open.then(|| keyboard.menu());
+            if !open {
+                self.keyboard = None;
+            }
+            self.ignore_held(pad);
+            return out;
+        }
         self.follow_presses(pad, now);
         let mut down = vec![false; self.states.len()];
         for owner in self.slots.values().filter_map(|s| s.owner) {
@@ -1745,7 +1857,29 @@ impl Engine {
         self.run_analog(pad, preferences, elapsed, &mut out);
         out.menu = self.menu(now);
         self.apply_changes(changes, shifts, held_layers);
+        if let Some(at) = out.commands.iter().position(|c| *c == System::Keyboard) {
+            out.commands.remove(at);
+            let keyboard = Keyboard::new(pad);
+            out = PadOutput { commands: out.commands, menu: Some(keyboard.menu()), ..Default::default() };
+            self.keyboard = Some(keyboard);
+            self.ignore_held(pad);
+        }
         out
+    }
+
+    /// Forget what was going on. Buttons still held count for nothing until
+    /// they are pressed anew.
+    fn ignore_held(&mut self, pad: &PadInput) {
+        self.states.iter_mut().for_each(|state| *state = BindingState::default());
+        for &(source, input) in BUTTONS {
+            self.slots.insert((source, input), Slot { down: pad.pressed(source, input), owner: None });
+        }
+        self.slots.retain(|key, _| BUTTONS.contains(key));
+        self.wheels.clear();
+        self.flicks.clear();
+        self.menus.clear();
+        self.pulls = Default::default();
+        self.last_touch.clear();
     }
 
     fn apply_changes(&mut self, changes: Vec<Action>, shifts: Vec<(Source, usize)>, held_layers: Vec<usize>) {

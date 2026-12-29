@@ -553,3 +553,25 @@ fn system_commands_are_asked_for_once() {
     let out = rig.collect(PadInput { buttons: A, ..Default::default() }, 500);
     assert_eq!(out.iter().flat_map(|o| &o.commands).copied().collect::<Vec<_>>(), [System::Screenshot]);
 }
+
+#[test]
+fn typing_on_the_keyboard_keeps_the_game_still() {
+    let text = buttons(r#""button_x" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action SHOW_KEYBOARD, , " } } } }
+        "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A" } } } }"#);
+    let mut rig = Rig::new(&text);
+    let shown = rig.press(0x4000, 100).menu.expect("the keyboard");
+    assert_eq!((shown.kind, shown.items.len()), (MenuKind::Keyboard, 45));
+    assert_eq!(shown.items[shown.selected.unwrap()], "g");
+    rig.press(0, 20);
+    // One to the right, and type it.
+    rig.press(0x0008, 20);
+    rig.press(0, 20);
+    let out = rig.press(A, 100);
+    assert_eq!((out.buttons, out.keys.into_iter().collect::<Vec<_>>()), (0, vec![u16::from(b'H')]));
+    assert!(rig.press(0, 100).keys.is_empty());
+    // B closes it, and the button that did so doesn't reach the game.
+    let out = rig.press(0x2000, 100);
+    assert_eq!((out.menu, out.buttons), (None, 0));
+    rig.press(0, 20);
+    assert_eq!(rig.press(A, 100).buttons, A);
+}
