@@ -454,3 +454,14 @@ fn scroll_wheel_steps_through_a_list() {
     let out = turn(&mut rig, 165.0, -55.0);
     assert_eq!((presses(&out, A), presses(&out, X)), (0, 1));
 }
+
+#[test]
+fn turbo_for_a_whole_group() {
+    let text = r#""controller_mappings" { "group" { "id" "0" "mode" "four_buttons" "inputs" {
+            "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A" } } } } }
+          "settings" { "hold_repeats" "1" "hold_repeat_inverval" "200" } }
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "button_diamond active" } } }"#;
+    let mut rig = Rig::new(text);
+    let out = rig.collect(PadInput { buttons: A, ..Default::default() }, 1000);
+    assert_eq!(presses(&out, A), 4);
+}

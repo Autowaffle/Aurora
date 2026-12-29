@@ -14,6 +14,8 @@ const FULL_SCALE: f32 = 32767.0;
 /// How long a one-shot activator (tap, start press, release) holds its output.
 /// Long enough for a game polling at 30 Hz to see it.
 const PULSE: Duration = Duration::from_millis(40);
+/// How often turbo repeats where the layout doesn't say.
+const REPEAT: Duration = Duration::from_millis(100);
 const TRIGGER_FULL_PULL: f32 = 0.9;
 const TRIGGER_SOFT_PULL: f32 = 10000.0 / FULL_SCALE;
 const STICK_EDGE: f32 = 25000.0 / FULL_SCALE;
@@ -692,7 +694,7 @@ impl References<'_> {
             "release" => Press::Release,
             "long_press" => Press::Long(settings.millis("long_press_time").unwrap_or(Duration::from_millis(500))),
             "double_press" => Press::Double(settings.millis("double_tap_time")
-                .or_else(|| settings.millis("doubletap_max_duration")).unwrap_or(Duration::from_millis(300))),
+                .or_else(|| settings.millis("doubetap_max_duration")).unwrap_or(Duration::from_millis(300))),
             "chord" => match settings.text("gyro_ratchet_button_mask").and_then(|m| m.parse().ok()).filter(|m| *m != 0) {
                 Some(mask) => Press::Chord { mask, all: settings.flag("gyro_ratchet_button_requireany_or_all") },
                 None => {
@@ -720,7 +722,7 @@ impl References<'_> {
             toggle: settings.flag("toggle"),
             cycle: settings.flag("cycle"),
             repeat: settings.flag("hold_repeats")
-                .then(|| settings.millis("repeat_rate").unwrap_or(Duration::from_millis(100)).max(PULSE)),
+                .then(|| settings.millis("repeat_rate").unwrap_or(REPEAT).max(PULSE)),
             delay_start: settings.millis("delay_start").unwrap_or_default(),
             delay_end: settings.millis("delay_end").unwrap_or_default(),
             press,
@@ -805,10 +807,21 @@ impl Layout {
                 inputs.push((input, layout.bindings.len()));
                 layout.bindings.push(activators);
             }
+            // Turbo can also be switched on for a whole group.
+            let settings = Settings::of(node);
+            if settings.flag("hold_repeats") {
+                // (Valve's spelling.)
+                let interval = settings.millis("hold_repeat_inverval").unwrap_or(REPEAT).max(PULSE);
+                for &(_, binding) in &inputs {
+                    for activator in layout.bindings[binding].iter_mut().filter(|a| a.press == Press::Full) {
+                        activator.repeat.get_or_insert(interval);
+                    }
+                }
+            }
             skipped.push(lost);
             layout.groups.push(Group {
                 mode: node.str("mode").unwrap_or_default().to_ascii_lowercase(),
-                settings: Settings::of(node),
+                settings,
                 inputs,
             });
         }
