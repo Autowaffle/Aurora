@@ -578,6 +578,7 @@ enum Analog {
     PadMouse([f32; 2]),
     GyroMouse([f32; 2]),
     GyroStick([f32; 2], usize),
+    Flick(FlickStick),
 }
 
 /// A layout ready to run.
@@ -940,12 +941,16 @@ impl Layout {
             "joystick_move" => source.is_stick() || source.is_pad() || source == Source::Dpad,
             "joystick_camera" | "mouse_joystick" => source.is_stick() || source == Source::Gyro,
             "joystick_mouse" => source.is_stick() || source == Source::Dpad,
-            "scrollwheel" => source.is_stick() || source.is_pad(),
+            "scrollwheel" | "flickstick" => source.is_stick() || source.is_pad(),
             "absolute_mouse" | "relative_mouse" => source.is_stick() || source.is_pad() || source == Source::Gyro,
             "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
             _ => false,
         };
-        (!known).then(|| format!("mode \"{mode}\" on {}", source.label()))
+        if !known {
+            return Some(format!("mode \"{mode}\" on {}", source.label()));
+        }
+        // Which angle each of Steam's numbers stands for isn't known yet.
+        (mode == "flickstick" && group.settings.flag("flickstick_snap_mode")).then(|| "flick stick snap angle".into())
     }
 
     fn analog(&self, source: Source, group: usize, settings: &Settings) -> Analog {
@@ -994,6 +999,7 @@ impl Layout {
             }
             "absolute_mouse" | "relative_mouse" if source.is_pad() => Analog::PadMouse(speed),
             "absolute_mouse" | "relative_mouse" | "gyro_to_mouse" if source == Source::Gyro => Analog::GyroMouse(speed),
+            "flickstick" if source.is_stick() || source.is_pad() => Analog::Flick(FlickStick::from_settings(settings)),
             _ => Analog::None,
         }
     }
@@ -1001,7 +1007,7 @@ impl Layout {
 
 impl Analog {
     fn moves_mouse(self) -> bool {
-        matches!(self, Self::StickMouse(..) | Self::PadMouse(_) | Self::GyroMouse(_))
+        matches!(self, Self::StickMouse(..) | Self::PadMouse(_) | Self::GyroMouse(_) | Self::Flick(_))
     }
 }
 
@@ -1078,6 +1084,78 @@ impl Pull {
             }
         }
         (self.soft, full)
+    }
+}
+
+// ------------------------------------------------------------------ flick stick
+
+/// Flick stick where the layout names nothing else: mouse pixels for a full
+/// turn, how far out the stick starts a flick, and how long the flick takes.
+/// Estimates until measured.
+const FLICK_DOTS: f32 = 6000.0;
+const FLICK_START: f32 = 0.9;
+const FLICK_TIME: f32 = 0.1;
+
+/// A flick stick's settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FlickStick {
+    pixels_per_degree: f32,
+    sweep: f32,
+    start: f32,
+    /// Pushed this close to straight ahead, in degrees, there is no flick.
+    forward: f32,
+    on_awake: bool,
+    rotation: f32,
+    /// Into mouse movement up and down instead of sideways.
+    vertical: bool,
+}
+
+impl FlickStick {
+    fn from_settings(settings: &Settings) -> Self {
+        let sweep = settings.number("flickstick_sweep_sensitivity").unwrap_or(100.0).clamp(0.0, 1000.0) / 100.0;
+        let sign = if settings.flag("invert_x") { -1.0 } else { 1.0 };
+        Self {
+            pixels_per_degree: sign * settings.number("flickstick_rotation_sensitivity").unwrap_or(FLICK_DOTS) / 360.0,
+            sweep,
+            start: settings.number("deadzone_inner_radius").map_or(FLICK_START, |v| (v / FULL_SCALE).clamp(0.05, 1.0)),
+            forward: settings.number("flickstick_forward_deadzone_angle").unwrap_or(0.0),
+            on_awake: settings.flag("flickstick_allow_flick_on_awake"),
+            rotation: settings.number("rotation").unwrap_or(0.0),
+            vertical: settings.number("output_axis") == Some(0.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Flick {
+    /// The stick has been at rest, so the next push is a new flick.
+    rested: bool,
+    /// Where it pointed last, while it is pushed out. Degrees clockwise from ahead.
+    angle: Option<f32>,
+    /// What is left of the flick, and how fast it goes, in degrees.
+    left: f32,
+    speed: f32,
+}
+
+impl Flick {
+    /// The degrees to turn in this step.
+    fn step(&mut self, stick: &FlickStick, [x, y]: [f32; 2], seconds: f32) -> f32 {
+        let wrap = |degrees: f32| (degrees + 180.0).rem_euclid(360.0) - 180.0;
+        let out = x.hypot(y) >= if self.angle.is_some() { stick.start - 0.02 } else { stick.start };
+        let angle = wrap(x.atan2(y).to_degrees() - stick.rotation);
+        let mut turn = 0.0;
+        match (out, self.angle) {
+            (true, Some(last)) => turn = wrap(angle - last) * stick.sweep,
+            (true, None) if (self.rested || stick.on_awake) && angle.abs() > stick.forward => {
+                (self.left, self.speed) = (angle, angle.abs() / FLICK_TIME);
+            }
+            _ => {}
+        }
+        self.angle = out.then_some(angle);
+        self.rested |= !out;
+        let flick = self.left.abs().min(self.speed * seconds).copysign(self.left);
+        self.left -= flick;
+        turn + flick
     }
 }
 
@@ -1332,6 +1410,7 @@ pub struct Engine {
     slots: HashMap<(Source, Input), Slot>,
     pulls: [Pull; 2],
     wheels: HashMap<Source, Wheel>,
+    flicks: HashMap<Source, Flick>,
     last_step: Option<Duration>,
     last_touch: HashMap<Source, [f32; 2]>,
     gyro_button: bool,
@@ -1351,6 +1430,7 @@ impl Engine {
             slots: HashMap::new(),
             pulls: Default::default(),
             wheels: HashMap::new(),
+            flicks: HashMap::new(),
             last_step: None,
             last_touch: HashMap::new(),
             gyro_button: false,
@@ -1550,6 +1630,7 @@ impl Engine {
         let mut touching = HashMap::new();
         let gyro_on = self.gyro_enabled(pad);
         let mut sticks = [[0.0f32; 2]; 2];
+        self.flicks.retain(|source, _| self.view.get(source).is_some_and(|view| matches!(view.analog, Analog::Flick(_))));
         for (&source, view) in &self.view {
             let preference = match source {
                 Source::LeftStick => preferences.left_deadzone,
@@ -1597,6 +1678,10 @@ impl Engine {
                         out.motion[0] -= yaw * GYRO_MOUSE_SPEED * speed[0] * seconds;
                         out.motion[1] -= pitch * GYRO_MOUSE_SPEED * speed[1] * seconds;
                     }
+                }
+                Analog::Flick(stick) => {
+                    let turn = self.flicks.entry(source).or_default().step(&stick, pad.vector(source), seconds);
+                    out.motion[usize::from(stick.vertical)] += turn * stick.pixels_per_degree;
                 }
                 Analog::GyroStick(speed, side) => {
                     if let Some([pitch, yaw, _]) = pad.gyro.filter(|_| gyro_on) {
@@ -1668,7 +1753,9 @@ impl SourceView {
             if source.is_pad() && !pad.touch_on(source).is_some_and(|t| t.down) {
                 return false;
             }
-            let outside = distance >= radius("edge_binding_radius", STICK_EDGE) - slack;
+            let ring = radius("edge_binding_radius", STICK_EDGE);
+            let ring = if self.mode == "flickstick" { radius("flickstick_command_binding_radius", ring) } else { ring };
+            let outside = distance >= ring - slack;
             return outside != self.settings.flag("edge_binding_invert");
         }
         let needs_click = self.settings.number("requires_click").map_or(source.is_pad(), |v| v != 0.0);

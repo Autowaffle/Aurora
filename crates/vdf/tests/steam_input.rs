@@ -465,3 +465,30 @@ fn turbo_for_a_whole_group() {
     let out = rig.collect(PadInput { buttons: A, ..Default::default() }, 1000);
     assert_eq!(presses(&out, A), 4);
 }
+
+#[test]
+fn flick_stick_turns_to_where_it_points_and_then_with_it() {
+    let text = r#""controller_mappings" { "group" { "id" "0" "mode" "flickstick" "settings" { "flickstick_rotation_sensitivity" "3600" } }
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "right_joystick active" } } }"#;
+    let mut rig = Rig::new(text);
+    assert!(rig.engine.layout().uses_keyboard_or_mouse());
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    let moved = |out: Vec<PadOutput>| out.iter().map(|o| o.motion[0]).sum::<f32>();
+    let stick = |x, y| PadInput { right: [x, y], ..Default::default() };
+    // Already pushed out when the layout starts: no flick.
+    assert_eq!(moved(rig.collect(stick(1.0, 0.0), 200)), 0.0);
+    rig.hold(stick(0.0, 0.0), 20);
+    // Flicked to the right: a quarter turn, ten pixels to the degree, and then it rests.
+    assert!((moved(rig.collect(stick(1.0, 0.0), 300)) - 900.0).abs() < 1.0);
+    // Turned on round to the back: another quarter turn.
+    let mut total = 0.0;
+    for step in 1..=45 {
+        let angle = (90.0 + 2.0 * step as f32).to_radians();
+        total += moved(rig.collect(stick(angle.sin(), angle.cos()), 2));
+    }
+    assert!((total - 900.0).abs() < 1.0, "{total}");
+    // Letting go turns nothing back.
+    assert_eq!(moved(rig.collect(stick(0.0, 0.0), 200)), 0.0);
+    // Flicked to the left, the other way.
+    assert!((moved(rig.collect(stick(-1.0, 0.0), 300)) + 900.0).abs() < 1.0);
+}
