@@ -573,6 +573,17 @@ enum Press {
     Long(Duration),
     Double(Duration),
     Chord { mask: u64, all: bool },
+    /// Fires part of the way into an analog pull or push, at its own threshold.
+    Soft(SoftPress),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SoftPress {
+    threshold: f32,
+    /// The same styles a trigger's soft pull has: `soft_press_sytle`, as Steam spells it.
+    style: TriggerStyle,
+    /// On below the threshold instead of above it.
+    invert: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -739,7 +750,12 @@ impl References<'_> {
     fn activator(&self, name: &str, node: &Obj, unsupported: &mut BTreeSet<String>) -> Option<Activator> {
         let settings = Settings::of(node);
         let press = match name.to_ascii_lowercase().as_str() {
-            "full_press" | "soft_press" => Press::Full,
+            "full_press" => Press::Full,
+            "soft_press" => Press::Soft(SoftPress {
+                threshold: settings.number("activation_threshold").map_or(SOFT_PRESS_THRESHOLD, |v| v / FULL_SCALE),
+                style: TriggerStyle::from_number(settings.number("soft_press_sytle")),
+                invert: settings.flag("edge_binding_invert"),
+            }),
             "start_press" => Press::Start,
             "release" => Press::Release,
             "long_press" => Press::Long(settings.millis("long_press_time").unwrap_or(Duration::from_millis(500))),
@@ -1093,6 +1109,8 @@ const HIP_FIRE: [Duration; 4] =
     [Duration::from_millis(100), Duration::from_millis(200), Duration::from_millis(350), Duration::from_millis(200)];
 /// How far a hair trigger has to turn around. An estimate until measured.
 const HAIR_TRAVEL: f32 = 0.05;
+/// Where a soft press fires when the layout doesn't say. An estimate until measured.
+const SOFT_PRESS_THRESHOLD: f32 = TRIGGER_SOFT_PULL;
 
 /// What a trigger's two presses follow: `adaptive_threshold` in the layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1104,8 +1122,8 @@ enum TriggerStyle {
 }
 
 impl TriggerStyle {
-    fn from_settings(settings: &Settings) -> Self {
-        match settings.number("adaptive_threshold").map(|v| v as i32) {
+    fn from_number(style: Option<f32>) -> Self {
+        match style.map(|v| v as i32) {
             Some(1) => Self::Hair,
             Some(n @ 2..=5) => Self::HipFire { window: HIP_FIRE[(n - 2) as usize], exclusive: n == 5 },
             _ => Self::Simple,
@@ -1610,6 +1628,8 @@ struct ActivatorState {
     on_since: Duration,
     output: bool,
     turn: usize,
+    /// A soft press's own threshold, which has its own memory.
+    pull: Pull,
 }
 
 impl ActivatorState {
@@ -1676,8 +1696,22 @@ impl BindingState {
         !self.down && self.tap.is_none() && self.activators.iter().all(ActivatorState::idle)
     }
 
-    fn step(&mut self, binding: &Binding, down: bool, now: Duration, pad: &PadInput, mut emit: impl FnMut(&Action, bool)) {
+    /// `depth` is how far the input is pulled or pushed, if it can be part of the way.
+    fn step(&mut self, binding: &Binding, down: bool, depth: Option<f32>, now: Duration, pad: &PadInput,
+        mut emit: impl FnMut(&Action, bool)) {
         self.activators.resize_with(binding.len(), Default::default);
+        // A digital input has no part way, so its soft press is its press.
+        let mut exclusive = false;
+        let soft: Vec<Option<bool>> = binding.iter().zip(&mut self.activators).map(|(activator, state)| {
+            let Press::Soft(soft) = activator.press else { return None };
+            let Some(depth) = depth else {
+                state.pull = Pull::default();
+                return Some(down);
+            };
+            let (past, _) = state.pull.step(soft.style, depth, soft.threshold, now);
+            exclusive |= past && matches!(soft.style, TriggerStyle::HipFire { exclusive: true, .. });
+            Some(past != soft.invert)
+        }).collect();
         let double = binding.iter().filter_map(|a| match a.press { Press::Double(d) => Some(d), _ => None }).max();
         let long = binding.iter().filter_map(|a| match a.press { Press::Long(d) => Some(d), _ => None }).min();
         let chord = binding.iter().any(|a| matches!(a.press, Press::Chord { mask, all } if mask_pressed(mask, all, pad)));
@@ -1707,8 +1741,10 @@ impl BindingState {
             tapped = true;
         }
 
-        for (activator, state) in binding.iter().zip(&mut self.activators) {
+        for ((activator, state), soft) in binding.iter().zip(&mut self.activators).zip(soft) {
             let (wanted, pulse) = match activator.press {
+                // With hip fire exclusive, the soft press takes the full press's place.
+                Press::Full if exclusive => (false, false),
                 Press::Full if !activator.interruptable => (down, false),
                 Press::Full => {
                     let waiting = long.is_some() || double.is_some_and(|window| held < window);
@@ -1719,6 +1755,7 @@ impl BindingState {
                 Press::Long(time) => (down && !self.second && held >= time, false),
                 Press::Double(_) => (down && self.second, false),
                 Press::Chord { .. } => (down && self.chorded, false),
+                Press::Soft(_) => (soft == Some(true), false),
             };
             let (on, fired) = state.step(activator, wanted, pulse, now);
             if !on {
@@ -1901,12 +1938,14 @@ impl Engine {
             down[owner] = true;
         }
         let layout = self.layout.clone();
+        let depths = self.depths(pad, &down);
         let (mut shifts, mut held_layers, mut changes) = (Vec::new(), Vec::new(), Vec::new());
         for (index, state) in self.states.iter_mut().enumerate() {
-            if !down[index] && state.idle() {
+            let depth = depths.get(&index).copied();
+            if !down[index] && depth.is_none() && state.idle() {
                 continue;
             }
-            state.step(&layout.bindings[index], down[index], now, pad, |action, fired| match action {
+            state.step(&layout.bindings[index], down[index], depth, now, pad, |action, fired| match action {
                 Action::Nothing => {}
                 Action::Button(bits) => out.buttons |= bits,
                 Action::Trigger(side) => out.triggers[*side] = 1.0,
@@ -1934,6 +1973,28 @@ impl Engine {
             self.ignore_held(pad);
         }
         out
+    }
+
+    /// How far each input with a soft press is pulled or pushed, by binding.
+    fn depths(&self, pad: &PadInput, down: &[bool]) -> HashMap<usize, f32> {
+        let mut depths = HashMap::new();
+        for (&source, view) in &self.view {
+            for &(input, binding) in &view.inputs {
+                if !self.layout.bindings[binding].iter().any(|a| matches!(a.press, Press::Soft(_))) {
+                    continue;
+                }
+                let depth = match (source.trigger_side(), input) {
+                    (Some(side), Input::Click | Input::Edge) => pad.triggers[side],
+                    (None, Input::North | Input::South | Input::East | Input::West) if source.is_stick() => {
+                        let [x, y] = pad.vector(source);
+                        if down[binding] { x.hypot(y).min(1.0) } else { 0.0 }
+                    }
+                    _ => continue,
+                };
+                depths.insert(binding, depth);
+            }
+        }
+        depths
     }
 
     /// Forget what was going on. Buttons still held count for nothing until
@@ -2024,7 +2085,7 @@ impl Engine {
             let source = [Source::LeftTrigger, Source::RightTrigger][side];
             let (style, threshold) = self.view.get(&source).map_or((TriggerStyle::Simple, TRIGGER_SOFT_PULL), |view| {
                 let radius = view.settings.number("edge_binding_radius").map_or(TRIGGER_SOFT_PULL, |v| v / FULL_SCALE);
-                (TriggerStyle::from_settings(&view.settings), radius)
+                (TriggerStyle::from_number(view.settings.number("adaptive_threshold")), radius)
             });
             self.pulls[side].step(style, pad.triggers[side], threshold, now)
         });
