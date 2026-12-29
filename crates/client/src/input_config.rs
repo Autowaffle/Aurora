@@ -80,8 +80,14 @@ impl BuiltInTemplate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "String")]
+#[serde(try_from = "String", into = "String")]
 pub struct LayoutId(String);
+
+impl From<LayoutId> for String {
+    fn from(id: LayoutId) -> Self {
+        id.0
+    }
+}
 
 impl TryFrom<String> for LayoutId {
     type Error = &'static str;
@@ -95,8 +101,14 @@ impl TryFrom<String> for LayoutId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "String")]
+#[serde(try_from = "String", into = "String")]
 pub struct TemplateFileName(String);
+
+impl From<TemplateFileName> for String {
+    fn from(name: TemplateFileName) -> Self {
+        name.0
+    }
+}
 
 impl TryFrom<String> for TemplateFileName {
     type Error = &'static str;
