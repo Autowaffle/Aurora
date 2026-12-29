@@ -351,6 +351,8 @@ pub struct PadId {
 pub(crate) struct HostPad {
     /// The layout to run, or a plain gamepad without one.
     pub layout: Option<std::sync::Arc<vdf::steam_input::Layout>>,
+    /// What runs instead while the guide button is held.
+    pub chords: Option<std::sync::Arc<vdf::steam_input::Layout>>,
     /// Pass everything on untouched; the game's side applies the layout.
     pub raw: bool,
     pub calibration: crate::steam_controls::SteamCalibration,
@@ -1184,10 +1186,14 @@ mod platform {
     impl Translation {
         fn new(pad: u32, revision: u64, host: HostPad) -> Self {
             let layout = host.layout.clone().unwrap_or_else(|| Arc::new(Layout::gamepad()));
-            let keyboard = layout.uses_keyboard_or_mouse().then(VirtualKeyboardMouse::create).and_then(|made| {
+            let chords = host.chords.clone();
+            let keys = layout.uses_keyboard_or_mouse() || chords.as_ref().is_some_and(|c| c.uses_keyboard_or_mouse());
+            let keyboard = keys.then(VirtualKeyboardMouse::create).and_then(|made| {
                 made.inspect_err(|e| tracing::warn!("controllers: no virtual keyboard and mouse for this layout: {e}")).ok()
             });
-            Self { pad, revision, host, engine: Engine::new(layout), started: Instant::now(), keyboard }
+            let mut engine = Engine::new(layout);
+            engine.set_chords(chords);
+            Self { pad, revision, host, engine, started: Instant::now(), keyboard }
         }
 
         fn preferences(&self, cal: &PadCalibration) -> Preferences {

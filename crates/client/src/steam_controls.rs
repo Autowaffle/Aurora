@@ -295,7 +295,7 @@ pub(crate) fn begin(game: Game, conn: Option<Connection>, applied: impl Fn(Strin
     let session = ControllerSession { id, include_xbox, stop: stop.clone() };
     if cfg!(target_os = "linux") {
         // Controller calibration applies from the start, the layout as soon as it's found.
-        publish(id, &game, &root, account, &HashMap::new());
+        publish(id, &game, &root, account, &HashMap::new(), &HashMap::new());
         let run = follow(id, game, root, account, conn, stop, applied);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn(run)),
@@ -322,6 +322,30 @@ pub(crate) fn effective_mode(app_id: AppId, steam_app_id: AppId, launch_mode: u8
     }
 }
 
+/// The app id Steam files its guide button chord layout under.
+const CHORDS: &str = "443510";
+
+/// What the guide button chords with: the layout chosen in Steam, or else
+/// Steam's own default.
+async fn chord_layout(conn: Option<&Connection>, account: u32, root: &Path, pad: PadId) -> Option<Arc<Layout>> {
+    let chosen = match selected_layout(root, account, CHORDS, pad) {
+        Some(SteamLayout::File(path)) => std::fs::read_to_string(path).ok(),
+        Some(SteamLayout::Workshop(id)) => match conn {
+            Some(conn) => input_config::workshop_file(conn, CHORDS.parse().unwrap_or_default(), id).await,
+            None => None,
+        },
+        None => None,
+    };
+    let text = chosen.or_else(|| {
+        controller_types(pad).iter().chain(&["xboxone"])
+            .find_map(|kind| std::fs::read_to_string(root.join("controller_base").join(format!("chord_{kind}.vdf"))).ok())
+    })?;
+    let doc = LayoutDocument::parse(&text).ok()?;
+    // A file without any sets would turn into a plain gamepad.
+    doc.mappings().obj("preset")?;
+    Some(Arc::new(Layout::compile(&doc)))
+}
+
 /// Keep the layouts current: the player can switch them, and connect another controller.
 async fn follow(
     id: u64, game: Game, root: PathBuf, account: u32, conn: Option<Connection>, stop: Arc<AtomicBool>, applied: impl Fn(String) + Send + Sync,
@@ -332,8 +356,12 @@ async fn follow(
         let connected = pads::connected_summary().pads;
         if current.as_ref() != Some(&(revision, connected.clone())) {
             let mut layouts = HashMap::new();
+            let mut chords = HashMap::new();
             let mut sources: Vec<String> = Vec::new();
             for pad in &connected {
+                if enabled() && let Some(layout) = chord_layout(conn.as_ref(), account, &root, *pad).await {
+                    chords.insert(*pad, layout);
+                }
                 let steam = enabled().then_some((game.steam_name.as_str(), *pad));
                 let resolved = input_config::resolve_layout(
                     conn.as_ref(), game.app_id, account, &root, &game.install_dir, &choice, None, steam,
@@ -351,7 +379,7 @@ async fn follow(
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            publish(id, &game, &root, account, &layouts);
+            publish(id, &game, &root, account, &layouts, &chords);
             for source in &sources {
                 tracing::info!("controllers: using layout {source}");
             }
@@ -388,7 +416,9 @@ fn compile(resolved: &ResolvedLayout, chosen: bool) -> Option<Compiled> {
     Some(Compiled { layout: Arc::new(layout), native })
 }
 
-fn publish(id: u64, game: &Game, root: &Path, account: u32, layouts: &HashMap<PadId, Compiled>) {
+fn publish(
+    id: u64, game: &Game, root: &Path, account: u32, layouts: &HashMap<PadId, Compiled>, chords: &HashMap<PadId, Arc<Layout>>,
+) {
     let import = enabled();
     let app_rumble = if import { source().apps.get(&game.steam_app_id).and_then(|a| a.rumble) } else { None };
     let mut pads_out = HashMap::new();
@@ -396,6 +426,7 @@ fn publish(id: u64, game: &Game, root: &Path, account: u32, layouts: &HashMap<Pa
         let steam = if import { calibration(root, account, pad) } else { SteamCalibration::default() };
         let compiled = layouts.get(&pad);
         pads_out.insert(pad, pads::HostPad {
+            chords: chords.get(&pad).cloned(),
             // The game's own actions are answered on the other side, from an untouched pad.
             raw: game.native_actions && compiled.is_some_and(|c| c.native),
             layout: compiled.filter(|c| !c.native).map(|c| c.layout.clone()),

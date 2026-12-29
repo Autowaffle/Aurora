@@ -575,3 +575,24 @@ fn typing_on_the_keyboard_keeps_the_game_still() {
     rig.press(0, 20);
     assert_eq!(rig.press(A, 100).buttons, A);
 }
+
+#[test]
+fn guide_button_chords_take_over_while_held() {
+    let layout = |text: &str| Arc::new(Layout::compile(&LayoutDocument::parse(text).unwrap()));
+    let mut rig = Rig::new(&buttons(r#""button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A" } } } }"#));
+    rig.engine.set_chords(Some(layout(&buttons(r#""button_a" { "activators" { "Full_Press" { "bindings" { "binding" "key_press F5" } } } }
+        "button_x" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action SHOW_KEYBOARD" } } } }"#))));
+    const GUIDE: u16 = 0x0400;
+    let out = rig.press(GUIDE | A, 100);
+    assert_eq!((out.buttons, out.keys.into_iter().collect::<Vec<_>>()), (0, vec![0x74]));
+    // Still held after the guide button: not a press of its own.
+    let out = rig.press(A, 100);
+    assert_eq!((out.buttons, out.keys.len()), (0, 0));
+    rig.press(0, 20);
+    assert_eq!(rig.press(A, 100).buttons, A);
+    rig.press(0, 20);
+    // A keyboard opened by a chord stays.
+    rig.press(GUIDE | 0x4000, 100);
+    assert_eq!(rig.press(0, 100).menu.expect("the keyboard").kind, MenuKind::Keyboard);
+    assert_eq!(rig.press(0x2000, 100).menu, None);
+}

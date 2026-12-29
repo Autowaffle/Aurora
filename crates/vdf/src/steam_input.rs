@@ -28,6 +28,8 @@ const GYRO_MOUSE_SPEED: f32 = 300.0;
 const GYRO_STICK_FULL: f32 = 5.0;
 /// Pixels for a swipe across a whole trackpad at 100% sensitivity.
 const PAD_MOUSE_SPEED: f32 = 1200.0;
+/// The guide button among [`PadInput::buttons`].
+const GUIDE: u16 = 0x0400;
 const CHANGE_PRESET_PREVIOUS: usize = 32765;
 const CHANGE_PRESET_NEXT: usize = 32766;
 
@@ -1723,6 +1725,9 @@ pub struct Engine {
     flicks: HashMap<Source, Flick>,
     menus: HashMap<Source, MenuState>,
     keyboard: Option<Keyboard>,
+    /// What runs while the guide button is held, and whether it is running.
+    chords: Option<Box<Engine>>,
+    chording: bool,
     last_step: Option<Duration>,
     last_touch: HashMap<Source, [f32; 2]>,
     gyro_button: bool,
@@ -1745,6 +1750,8 @@ impl Engine {
             flicks: HashMap::new(),
             menus: HashMap::new(),
             keyboard: None,
+            chords: None,
+            chording: false,
             last_step: None,
             last_touch: HashMap::new(),
             gyro_button: false,
@@ -1752,6 +1759,11 @@ impl Engine {
         };
         engine.rebuild_view();
         engine
+    }
+
+    /// Steam's guide button chord layout, which takes over while that is held.
+    pub fn set_chords(&mut self, chords: Option<Arc<Layout>>) {
+        self.chords = chords.map(|layout| Box::new(Self::new(layout)));
     }
 
     pub fn layout(&self) -> &Arc<Layout> {
@@ -1813,6 +1825,20 @@ impl Engine {
     }
 
     pub fn step(&mut self, pad: &PadInput, preferences: &Preferences, now: Duration) -> PadOutput {
+        if let Some(chords) = &mut self.chords {
+            // A keyboard opened by a chord stays after the guide button is let go.
+            if pad.buttons & GUIDE != 0 || chords.keyboard.is_some() {
+                let out = chords.step(&PadInput { buttons: pad.buttons & !GUIDE, ..*pad }, preferences, now);
+                (self.chording, self.last_step) = (true, Some(now));
+                // The game gets nothing meanwhile.
+                self.ignore_held(pad);
+                return out;
+            }
+            if std::mem::take(&mut self.chording) {
+                chords.ignore_held(&PadInput::default());
+                chords.last_step = None;
+            }
+        }
         let elapsed = self.last_step.map_or(Duration::ZERO, |last| now.saturating_sub(last)).min(Duration::from_millis(50));
         self.last_step = Some(now);
         let mut out = PadOutput::default();

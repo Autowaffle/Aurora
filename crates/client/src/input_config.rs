@@ -368,7 +368,7 @@ fn player_workshop_choices(steam_root: &Path, account: u32, app_id: AppId, xbox_
 
 /// A configuration from the Workshop (they belong to Steam's controller
 /// configs app, 241100, not to the game).
-async fn workshop_file(conn: &Connection, _app_id: AppId, id: u64) -> Option<String> {
+pub(crate) async fn workshop_file(conn: &Connection, _app_id: AppId, id: u64) -> Option<String> {
     community::download_text(conn, id, None).await.ok()
 }
 
