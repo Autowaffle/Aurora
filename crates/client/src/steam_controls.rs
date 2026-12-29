@@ -189,6 +189,17 @@ pub(crate) fn selected_layout(steam_root: &Path, account: u32, game: &str, pad: 
     })
 }
 
+/// Whether Steam has a layout chosen for `game` on any controller.
+fn has_layout(steam_root: &Path, account: u32, game: &str) -> bool {
+    let game = game.to_lowercase();
+    let sets = config_files(&config_dir(steam_root, account), |name| name.starts_with("configset_") && name.ends_with(".vdf"));
+    !game.is_empty()
+        && sets.into_iter().any(|path| {
+            std::fs::read_to_string(path).ok().and_then(|text| vdf::parse(&text).ok())
+                .is_some_and(|doc| doc.obj("controller_config").and_then(|c| c.obj(&game)).is_some())
+        })
+}
+
 /// What the settings page shows for a connected controller.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SteamControllerStatus {
@@ -275,7 +286,13 @@ pub(crate) fn begin(game: Game, conn: Option<Connection>, applied: impl Fn(Strin
     let summary = pads::ready_summary();
     let custom = input_config::app_binding(game.app_id) != BindingChoice::Auto;
     let (root, account) = { let s = source(); (s.root.clone(), s.account) };
-    let from_steam = enabled() && summary.pads.iter().any(|pad| selected_layout(&root, account, &game.steam_name, *pad).is_some());
+    let from_steam = enabled()
+        && if summary.pads.is_empty() {
+            // The controller may be switched on after the game.
+            has_layout(&root, account, &game.steam_name)
+        } else {
+            summary.pads.iter().any(|pad| selected_layout(&root, account, &game.steam_name, *pad).is_some())
+        };
     let include_xbox = mode == 1 || custom || from_steam;
     if !include_xbox && summary.non_xbox_enabled == 0 {
         return None;
@@ -472,6 +489,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn knows_a_layout_before_the_controller_is_on() {
+        let steam = Steam::new("any-layout", &[("configset_controller_xbox360.vdf", r#""controller_config" { "252950" { "workshop" "7" } }"#)]);
+        assert!(has_layout(&steam.0, ACCOUNT, "252950"));
+        assert!(!has_layout(&steam.0, ACCOUNT, "730"));
+        assert!(!has_layout(&steam.0, ACCOUNT, ""));
     }
 
     #[test]

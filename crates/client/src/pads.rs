@@ -396,6 +396,8 @@ pub struct ConnectedPadSummary {
     pub pads: Vec<PadId>,
     /// SDL3 mapping strings for connected controllers (`SDL_GAMECONTROLLERCONFIG`).
     pub sdl_mappings: Vec<String>,
+    /// Wheels, flight sticks and anything else SDL has no gamepad mapping for.
+    pub other_joysticks: Vec<(u16, u16)>,
     pub sdl_active: bool,
 }
 
@@ -706,6 +708,26 @@ mod sdl_dyn {
         }
     }
 
+    /// USB ids of the joysticks that aren't among the gamepads.
+    pub fn other_joysticks(sdl: &Sdl, gamepads: &[u32]) -> Vec<(u16, u16)> {
+        let Some(get_joys) = sdl.get_joysticks else { return Vec::new() };
+        let mut n = 0;
+        let ids = unsafe { get_joys(&mut n) };
+        if ids.is_null() {
+            return Vec::new();
+        }
+        let list: Vec<u32> = unsafe { std::slice::from_raw_parts(ids, n.max(0) as usize) }.to_vec();
+        unsafe { (sdl.free)(ids.cast()) };
+        list.into_iter()
+            .filter(|id| !gamepads.contains(id))
+            .map(|id| {
+                let vid = sdl.joystick_vendor_for_id.map_or(0, |f| unsafe { f(id) });
+                let pid = sdl.joystick_product_for_id.map_or(0, |f| unsafe { f(id) });
+                (vid, pid)
+            })
+            .collect()
+    }
+
     pub fn sdl() -> Option<&'static Sdl> {
         static SDL: OnceLock<Option<Sdl>> = OnceLock::new();
         SDL.get_or_init(load_sdl).as_ref()
@@ -948,6 +970,55 @@ pub(crate) fn translated_vid_pids() -> Vec<(u16, u16)> {
         }
     }
     ids
+}
+
+/// The SDL switches that keep a game from reading a controller as well as the
+/// virtual pad made of it. SDL and Proton both go by them. `inherited` is the
+/// environment the game would get anyway.
+pub(crate) fn hidden_pad_env(inherited: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let every_pad = cfg!(target_os = "linux") && vpad_include_xbox();
+    let all_families = settings().families.bitmask() == shm::FAMILY_ALL;
+    hide_env(&connected_summary(), &translated_vid_pids(), every_pad, all_families, inherited)
+}
+
+fn hide_env(
+    summary: &ConnectedPadSummary, translated: &[(u16, u16)], every_pad: bool, all_families: bool,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    const IGNORE: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
+    const EXCEPT: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT";
+    let id = |(vendor, product): &(u16, u16)| format!("0x{vendor:04X}/0x{product:04X}");
+    // A real Xbox 360 pad has the virtual pad's usual id, so that one takes Steam's.
+    let steam_virtual =
+        every_pad && summary.pads.iter().any(|p| (p.vendor, p.product) == crate::vpad::XBOX_360);
+    let mut env = Vec::new();
+    if every_pad && all_families && inherited(EXCEPT).is_none() {
+        // Naming what to keep also covers controllers switched on after the game.
+        let ours = if steam_virtual { crate::vpad::STEAM_VIRTUAL } else { crate::vpad::XBOX_360 };
+        let mut keep = vec![id(&ours)];
+        for other in summary.other_joysticks.iter().filter(|o| **o != (0, 0) && !translated.contains(o)) {
+            if !keep.contains(&id(other)) {
+                keep.push(id(other));
+            }
+        }
+        env.push((EXCEPT, keep.join(",")));
+    } else {
+        let mut entries: Vec<String> = inherited(IGNORE)
+            .map(|s| s.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        for item in translated.iter().map(id) {
+            if !entries.iter().any(|e| e.eq_ignore_ascii_case(&item)) {
+                entries.push(item);
+            }
+        }
+        if !entries.is_empty() {
+            env.push((IGNORE, entries.join(",")));
+        }
+    }
+    if steam_virtual {
+        env.push(("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1".to_string()));
+    }
+    env
 }
 
 fn vpad_active() -> bool {
@@ -1352,6 +1423,8 @@ mod platform {
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
         let mut last_launcher: Option<LauncherPadFrame> = None;
         let mut scanned: Option<Instant> = None;
+        let mut others: Vec<(u16, u16)> = Vec::new();
+        let mut ticked = Instant::now();
         let init_flags = sdl_dyn::INIT_GAMEPAD | sdl_dyn::INIT_HAPTIC;
         loop {
             if !reader_needed() {
@@ -1405,6 +1478,7 @@ mod platform {
                     Vec::new()
                 };
                 sdl_dyn::log_unmapped_joysticks(sdl, &list, &mut seen_unmapped);
+                others = sdl_dyn::other_joysticks(sdl, &list);
                 for id in list {
                     if pads.iter().any(|o| o.id == id) {
                         continue;
@@ -1442,6 +1516,11 @@ mod platform {
             let rumble_target = rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take();
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
+            // A game waits on this loop when it sets up rumble on a virtual pad.
+            if virtual_on && ticked.elapsed() > Duration::from_secs(1) {
+                tracing::warn!("controllers: input stalled for {:.1} s", ticked.elapsed().as_secs_f32());
+            }
+            ticked = Instant::now();
             // Games are told to ignore a hidden pad by its id, which must not be the virtual one's.
             let virtual_id = if virtual_include_xbox && pads.iter().any(|p| (p.vendor, p.product) == crate::vpad::XBOX_360) {
                 crate::vpad::STEAM_VIRTUAL
@@ -1451,7 +1530,7 @@ mod platform {
             let host_revision = HOST_PADS.lock().unwrap_or_else(|e| e.into_inner()).revision;
             let mut ui_list = Vec::with_capacity(pads.len());
             let mut launcher_pads = Vec::with_capacity(pads.len());
-            let mut summary = ConnectedPadSummary { sdl_active: true, ..Default::default() };
+            let mut summary = ConnectedPadSummary { sdl_active: true, other_joysticks: others.clone(), ..Default::default() };
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
             pads.retain_mut(|o| {
@@ -2200,6 +2279,38 @@ mod tests {
         assert_eq!(ControllerFamily::classify(0, 0x1234, "8BitDo Ultimate Xbox"), ControllerFamily::Xbox);
         assert_eq!(ControllerFamily::classify(0, 0x1234, "DualSense Wireless Controller"), ControllerFamily::PlayStation);
         assert_eq!(ControllerFamily::classify(0, 0x1234, "Generic USB Gamepad"), ControllerFamily::Generic);
+    }
+
+    /// A controller switched on after the game has to be hidden from it too.
+    #[test]
+    fn games_only_see_the_virtual_pad() {
+        const EXCEPT: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT";
+        const IGNORE: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
+        let none = |_: &str| None;
+        let pad = |vendor, product| PadId { vendor, product, family: ControllerFamily::Xbox };
+        // Nothing connected yet, then a wheel that has to stay visible.
+        let mut summary = ConnectedPadSummary::default();
+        assert_eq!(hide_env(&summary, &[], true, true, none), [(EXCEPT, "0x045E/0x028E".to_string())]);
+        summary.pads = vec![pad(0x2dc8, 0x310a)];
+        summary.other_joysticks = vec![(0x046d, 0xc24f), (0x2dc8, 0x310a), (0, 0)];
+        assert_eq!(
+            hide_env(&summary, &[(0x2dc8, 0x310a)], true, true, none),
+            [(EXCEPT, "0x045E/0x028E,0x046D/0xC24F".to_string())]
+        );
+        // A real 360 pad shares the usual id, so the virtual one is Steam's.
+        summary = ConnectedPadSummary { pads: vec![pad(0x045e, 0x028e)], ..Default::default() };
+        assert_eq!(
+            hide_env(&summary, &[(0x045e, 0x028e)], true, true, none),
+            [(EXCEPT, "0x28DE/0x11FF".to_string()), ("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1".to_string())]
+        );
+        // Only some pads are translated, so only those are hidden.
+        let summary = ConnectedPadSummary::default();
+        let had = |key: &str| (key == IGNORE).then(|| "0x1111/0x2222".to_string());
+        assert_eq!(
+            hide_env(&summary, &[(0x054c, 0x0ce6)], false, true, had),
+            [(IGNORE, "0x1111/0x2222,0x054C/0x0CE6".to_string())]
+        );
+        assert_eq!(hide_env(&summary, &[], true, false, none), []);
     }
 
     #[test]

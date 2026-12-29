@@ -26,10 +26,6 @@ const BUTTONS: [(u16, u16); 11] = [
     (0x0040, 0x13d),
     (0x0080, 0x13e),
 ];
-pub const XBOX_360: (u16, u16) = (0x045e, 0x028e);
-/// Steam's own virtual pad, which games and SDL know as an Xbox 360 pad too.
-/// For when the real one is an Xbox 360 pad and has to be hidden by its id.
-pub const STEAM_VIRTUAL: (u16, u16) = (0x28de, 0x11ff);
 const AXES: [u16; 8] = [0, 1, 3, 4, 2, 5, 16, 17];
 
 pub(crate) fn open() -> io::Result<File> {
