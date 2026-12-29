@@ -17,7 +17,7 @@ use crate::pads::{Pad, SteamInputPad};
 use crate::pads_shm::{self, PadCalibration};
 use crate::protocol::{Reply, Request};
 use vdf::controller::{Control, LayoutDocument, Output};
-use vdf::steam_input::Response;
+use vdf::steam_input::{PressState, Presses, Response};
 use crate::state::{Bytes, lock};
 use crate::vt::Fp;
 use std::collections::HashMap;
@@ -87,126 +87,17 @@ const RB: u16 = 0x0200;
 
 // ---------------------------------------------------------------- bindings
 
-#[derive(Debug, PartialEq, Eq)]
-enum ActivatorKind {
-    FullPress,
-    StartPress,
-    Release,
-    LongPress,
-}
-
-#[derive(Debug)]
-pub(crate) struct ActivatorBinding<T = String> {
-    kind: ActivatorKind,
-    delay_start: Duration,
-    delay_end: Duration,
-    actions: Vec<T>,
-}
-
-impl<T> ActivatorBinding<T> {
-    pub(crate) fn timed(&self) -> bool {
-        self.kind != ActivatorKind::FullPress || !self.delay_start.is_zero() || !self.delay_end.is_zero()
-    }
-}
-
-pub(crate) fn activators<T>(input: &vdf::Obj, select: impl Fn(Output) -> Option<T>) -> Vec<ActivatorBinding<T>> {
-    let mut result = Vec::new();
-    for (name, value) in input.obj("activators").into_iter().flat_map(vdf::Obj::iter) {
-        let Some(act) = value.as_obj() else { continue };
-        let actions: Vec<_> = vdf::controller::activator_commands(act)
-            .filter_map(Output::parse).filter_map(&select).collect();
-        if actions.is_empty() {
-            continue;
-        }
-        let kind = match name.to_ascii_lowercase().as_str() {
-            "start_press" => ActivatorKind::StartPress,
-            "release" | "release_press" => ActivatorKind::Release,
-            "long_press" => ActivatorKind::LongPress,
-            // Full_Press and previously supported unrecognized activators.
-            _ => ActivatorKind::FullPress,
-        };
-        let ms = |key| act.obj("settings")?.u64(key).map(Duration::from_millis);
-        let delay_start = match kind {
-            // Default to a 320 ms hold only when neither threshold is specified.
-            ActivatorKind::LongPress => ms("long_press_time")
-                .or_else(|| ms("delay_start"))
-                .unwrap_or(Duration::from_millis(320)),
-            _ => ms("delay_start").unwrap_or_default(),
-        };
-        result.push(ActivatorBinding { kind, delay_start, delay_end: ms("delay_end").unwrap_or_default(), actions });
-    }
-    result
-}
-
-#[derive(Default, Clone, Copy)]
-pub(crate) struct PressState {
-    pressed: Option<Instant>,
-    released: Option<Instant>,
-    previous: Option<Instant>,
-    sampled: Option<Instant>,
-}
-
-impl PressState {
-    pub(crate) fn update(mut self, down: bool, now: Instant) -> Self {
-        if self.sampled == Some(now) {
-            return self;
-        }
-        self.previous = self.sampled.replace(now);
-        if down && !self.down() {
-            self.pressed = Some(now);
-        } else if !down && self.down() {
-            self.released = Some(now);
-        }
-        self
-    }
-
-    fn down(&self) -> bool {
-        self.pressed > self.released
-    }
-
-    pub(crate) fn active<'a, T>(&self, binding: &'a ActivatorBinding<T>) -> &'a [T] {
-        let Some(now) = self.sampled else { return &[] };
-        let start = binding.delay_start;
-        let end = binding.delay_end;
-        let pulse = |edge: Instant| {
-            let elapsed = now.duration_since(edge);
-            // Several polls may occur in a frame. Also expose a delayed pulse
-            // on the first sample across its threshold at low polling rates.
-            let width = if end.is_zero() { Duration::from_millis(16) } else { end };
-            elapsed >= start && (elapsed - start < width
-                || self.previous.is_none_or(|t| t < edge || t.duration_since(edge) < start))
-        };
-        let active = match binding.kind {
-            ActivatorKind::StartPress => self.pressed.is_some_and(|press| {
-                pulse(press) && (self.down()
-                    || self.released.is_some_and(|release| release.duration_since(press) >= start))
-            }),
-            ActivatorKind::Release => self.released.is_some_and(pulse),
-            ActivatorKind::FullPress | ActivatorKind::LongPress => self.pressed.is_some_and(|press| {
-                if self.down() {
-                    now.duration_since(press) >= start
-                } else {
-                    self.released.is_some_and(|release| {
-                        release.duration_since(press) >= start && now.duration_since(release) < end
-                    })
-                }
-            }),
-        };
-        if active { &binding.actions } else { &[] }
-    }
-}
-
 #[derive(Debug)]
 struct DigitalInput {
     // Unique within the compiled layout, including across groups.
     timing_id: Option<usize>,
     name: String,
-    bindings: Vec<ActivatorBinding>,
+    presses: Presses<String>,
 }
 
 impl DigitalInput {
     fn binds(&self, action: &str) -> bool {
-        self.bindings.iter().any(|b| b.actions.iter().any(|a| a == action))
+        self.presses.commands().any(|a| a == action)
     }
 }
 
@@ -254,17 +145,17 @@ impl Bindings {
                     if let Some(inputs) = o.obj("inputs") {
                         for (name, input) in inputs.iter() {
                             if let Some(input) = input.as_obj() {
-                                let acts = activators(input, |output| match output {
+                                let presses = Presses::of(input, |output| match output {
                                     Output::Native(_, action) => Some(action),
                                     _ => None,
                                 });
-                                if !acts.is_empty() {
-                                    let timing_id = acts.iter().any(ActivatorBinding::timed).then(|| {
+                                if !presses.is_empty() {
+                                    let timing_id = presses.timed().then(|| {
                                         b.timed_inputs += 1;
                                         b.timed_inputs
                                     });
                                     let name = name.to_ascii_lowercase();
-                                    g.inputs.push(DigitalInput { timing_id, name, bindings: acts });
+                                    g.inputs.push(DigitalInput { timing_id, name, presses });
                                 }
                             }
                         }
@@ -322,6 +213,15 @@ impl Bindings {
 
 fn trigger_edge(calibrated: bool, cal: &PadCalibration) -> u8 {
     if calibrated { 0 } else { (cal.trigger_threshold * 255.0).round().max(1.0) as u8 }
+}
+
+/// A timed input of one controller, as last sampled.
+#[derive(Default)]
+struct Press {
+    state: PressState,
+    /// The actions its activators have on.
+    on: Vec<String>,
+    sampled: Option<Instant>,
 }
 
 /// Is `input` of a group on `source` pressed?
@@ -486,7 +386,7 @@ struct Input {
     /// Per controller: active set and layers.
     active: HashMap<u64, (u64, Vec<u64>)>,
     pads: [Option<SteamInputPad>; 4],
-    presses: HashMap<(u64, usize), PressState>,
+    presses: HashMap<(u64, usize), Press>,
     polled: Option<Instant>,
     cal: Option<PadCalibration>,
 }
@@ -732,12 +632,15 @@ fn sample_inputs(s: &mut Input, now: Instant) {
             for input in &g.inputs {
                 let Some(id) = input.timing_id else { continue };
                 let down = pressed(&pad, source, &g.mode, &input.name, edge);
-                let state = presses.entry((handle, id)).or_default();
-                *state = state.update(down, now);
+                let press = presses.entry((handle, id)).or_default();
+                if press.sampled.replace(now) != Some(now) {
+                    press.on.clear();
+                    input.presses.step(&mut press.state, down, now, |action| press.on.push(action.clone()));
+                }
             }
         }
     }
-    presses.retain(|_, state| state.sampled == Some(now));
+    presses.retain(|_, press| press.sampled == Some(now));
     s.presses = presses;
 }
 
@@ -926,9 +829,7 @@ extern "C" fn digital_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> 
                 active = true;
                 state |= match input.timing_id {
                     None => pressed(&pad, source, &g.mode, &input.name, edge),
-                    Some(id) => s.presses.get(&(handle, id)).is_some_and(|press| {
-                        input.bindings.iter().any(|binding| press.active(binding).contains(&name))
-                    }),
+                    Some(id) => s.presses.get(&(handle, id)).is_some_and(|press| press.on.contains(&name)),
                 };
             }
         }
@@ -1156,34 +1057,40 @@ mod tests {
                    LayoutDocument::parse(DPAD).unwrap().legacy_map());
     }
 
-    #[test]
-    fn delayed_start_press_cancels_short_taps() {
-        let binding = ActivatorBinding {
-            kind: ActivatorKind::StartPress,
-            delay_start: Duration::from_millis(40),
-            delay_end: Duration::ZERO,
-            actions: vec![A],
-        };
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let down = PressState::default().update(true, start);
-        let tap = down.update(false, at(39));
-        assert!(tap.active(&binding).is_empty());
-        assert!(tap.update(false, at(40)).active(&binding).is_empty());
-        assert_eq!(down.update(true, at(40)).active(&binding), &[A]);
-        assert_eq!(down.update(false, at(41)).active(&binding), &[A]);
+    fn step<T: Clone>(presses: &Presses<T>, state: &mut PressState, down: bool, now: Instant) -> Vec<T> {
+        let mut on = Vec::new();
+        presses.step(state, down, now, |command| on.push(command.clone()));
+        on
     }
 
     #[test]
-    fn long_press_without_settings_requires_320_ms() {
+    fn delayed_start_press_cancels_short_taps() {
+        let doc = vdf::parse(r#""activators" {
+            "Start_Press" { "bindings" { "binding" "game_action Set go" } "settings" { "delay_start" "40" } }
+        }"#).unwrap();
+        let presses = Presses::of(&doc, Some);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut down = PressState::default();
+        assert!(step(&presses, &mut down, true, start).is_empty());
+        let mut tap = down.clone();
+        assert!(step(&presses, &mut tap, false, at(39)).is_empty());
+        assert!(step(&presses, &mut tap, false, at(40)).is_empty());
+        assert_eq!(step(&presses, &mut down.clone(), true, at(40)).len(), 1);
+        assert_eq!(step(&presses, &mut down, false, at(41)).len(), 1);
+    }
+
+    #[test]
+    fn long_press_without_settings_takes_steams_measured_time() {
         let doc = vdf::parse(r#""activators" {
             "Long_Press" { "bindings" { "binding" "game_action Set hold" } }
         }"#).unwrap();
-        let bindings = activators(&doc, Some);
+        let presses = Presses::of(&doc, Some);
         let start = Instant::now();
-        let down = PressState::default().update(true, start);
-        assert!(down.update(true, start + Duration::from_millis(319)).active(&bindings[0]).is_empty());
-        assert_eq!(down.update(true, start + Duration::from_millis(320)).active(&bindings[0]).len(), 1);
+        let mut state = PressState::default();
+        step(&presses, &mut state, true, start);
+        assert!(step(&presses, &mut state, true, start + Duration::from_millis(449)).is_empty());
+        assert_eq!(step(&presses, &mut state, true, start + Duration::from_millis(450)).len(), 1);
     }
 
     #[test]
@@ -1202,7 +1109,7 @@ mod tests {
             assert_eq!(read(0, direction, t), LB);
             assert_eq!(read(1, 0, t + 10), 0);
             assert_eq!(read(0, 0, t + 50), LB | release);
-            assert_eq!(read(0, 0, t + 70), LB);
+            assert_eq!(read(0, 0, t + 90), LB);
             assert_eq!(read(0, 0, t + 250), 0);
 
             let t = t + 300;
@@ -1235,10 +1142,7 @@ mod tests {
         s.pads[1] = Some(pad);
         sample_inputs(&mut s, start + Duration::from_millis(200));
         let input = &s.bindings.as_ref().unwrap().groups["15"].inputs[0];
-        let actions = |handle| {
-            let press = s.presses[&(handle, input.timing_id.unwrap())];
-            input.bindings.iter().flat_map(|b| press.active(b)).cloned().collect::<Vec<_>>()
-        };
+        let actions = |handle| s.presses[&(handle, input.timing_id.unwrap())].on.clone();
         assert_eq!(actions(1), ["Y"]);
         assert_eq!(actions(2), ["SHOULDER_LEFT"]);
         assert_eq!(actions(1), ["Y"]);
@@ -1251,30 +1155,27 @@ mod tests {
     fn native_activators_share_edges_and_keep_independent_delays() {
         let doc = vdf::parse(r#""activators" {
             "Start_Press" { "bindings" { "binding" "game_action Set start" "binding" "game_action Set second" } }
-            "Release_Press" { "bindings" { "binding" "game_action Set up" } "settings" { "delay_start" "40" } }
+            "Release_Press" { "bindings" { "binding" "game_action Set up" } "settings" { "delay_start" "40" "interruptable" "0" } }
             "Long_Press" { "bindings" { "binding" "game_action Set hold" } "settings" { "long_press_time" "100" "delay_start" "20" } }
-            "Full_Press" { "bindings" { "binding" "game_action Set regular" } }
-            "Full_Press" { "bindings" { "binding" "game_action Set tail" } "settings" { "delay_start" "30" "delay_end" "20" } }
+            "Full_Press" { "bindings" { "binding" "game_action Set regular" } "settings" { "interruptable" "0" } }
+            "Full_Press" { "bindings" { "binding" "game_action Set tail" } "settings" { "delay_start" "30" "delay_end" "20" "interruptable" "0" } }
         }"#).unwrap();
-        let bindings = activators(&doc, |output| match output {
+        let presses = Presses::of(&doc, |output| match output {
             Output::Native(_, action) => Some(action),
             _ => None,
         });
         let start = Instant::now();
-        let mut press = PressState::default();
-        let mut read = |down, ms| {
-            press = press.update(down, start + Duration::from_millis(ms));
-            bindings.iter().flat_map(|b| press.active(b)).cloned().collect::<Vec<_>>()
-        };
+        let mut state = PressState::default();
+        let mut read = |down, ms| step(&presses, &mut state, down, start + Duration::from_millis(ms));
         assert!(read(false, 0).is_empty());
         assert_eq!(read(true, 1), ["start", "second", "regular"]);
-        assert_eq!(read(true, 21), ["regular"]);
+        assert_eq!(read(true, 36), ["regular", "tail"]);
         assert_eq!(read(true, 100), ["regular", "tail"]);
         assert_eq!(read(true, 101), ["hold", "regular", "tail"]);
         assert_eq!(read(false, 110), ["tail"]);
         assert!(read(false, 130).is_empty());
         assert_eq!(read(false, 180), ["up"]);
-        assert!(read(false, 181).is_empty());
+        assert!(read(false, 220).is_empty());
     }
 
     #[test]

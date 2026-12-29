@@ -637,27 +637,136 @@ struct SoftPress {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Activator {
+struct Activator<A = Action> {
     press: Press,
-    actions: Vec<Action>,
+    actions: Vec<A>,
     interruptable: bool,
     toggle: bool,
     cycle: bool,
     repeat: Option<Duration>,
     delay_start: Duration,
     delay_end: Duration,
+    /// How long a one-shot press holds its output.
+    pulse: Duration,
 }
 
 impl Activator {
     fn plain(action: Action) -> Self {
         Self {
             press: Press::Full, actions: vec![action], interruptable: true, toggle: false, cycle: false,
-            repeat: None, delay_start: Duration::ZERO, delay_end: Duration::ZERO,
+            repeat: None, delay_start: Duration::ZERO, delay_end: Duration::ZERO, pulse: PULSE,
         }
     }
 }
 
+impl<A> Activator<A> {
+    /// The activator called `name`, around the commands already read from it.
+    fn new(name: &str, node: &Obj, actions: Vec<A>, unsupported: &mut BTreeSet<String>) -> Option<Self> {
+        let settings = Settings::of(node);
+        let delay_start = settings.millis("delay_start");
+        let delay_end = settings.millis("delay_end");
+        let press = match name.to_ascii_lowercase().as_str() {
+            "full_press" => Press::Full,
+            "soft_press" => Press::Soft(SoftPress {
+                threshold: settings.number("activation_threshold").map_or(SOFT_PRESS_THRESHOLD, |v| v / FULL_SCALE),
+                style: TriggerStyle::from_number(settings.number("soft_press_sytle")),
+                invert: settings.flag("edge_binding_invert"),
+            }),
+            "start_press" => Press::Start,
+            "release" | "release_press" => Press::Release,
+            // Some layouts give the hold as the start delay.
+            "long_press" => Press::Long(settings.millis("long_press_time").or(delay_start).unwrap_or(LONG_PRESS)),
+            "double_press" => Press::Double(settings.millis("double_tap_time")
+                .or_else(|| settings.millis("doubetap_max_duration")).unwrap_or(DOUBLE_PRESS)),
+            "chord" => match settings.text("gyro_ratchet_button_mask").and_then(|m| m.parse().ok()).filter(|m| *m != 0) {
+                Some(mask) => Press::Chord { mask, all: settings.flag("gyro_ratchet_button_requireany_or_all") },
+                None => {
+                    unsupported.insert("chord without a partner button".into());
+                    return None;
+                }
+            },
+            _ => {
+                unsupported.insert(format!("activator \"{name}\""));
+                return None;
+            }
+        };
+        // A one-shot press holds for its end delay; the others let go that much later.
+        let one_shot = matches!(press, Press::Start | Press::Release);
+        let pulse = if one_shot { delay_end.filter(|d| !d.is_zero()).unwrap_or(PULSE) } else { PULSE };
+        Some(Self {
+            interruptable: settings.number("interruptable").map_or(press == Press::Full, |v| v != 0.0),
+            toggle: settings.flag("toggle"),
+            cycle: settings.flag("cycle"),
+            repeat: settings.flag("hold_repeats")
+                .then(|| settings.millis("repeat_rate").unwrap_or(REPEAT).max(PULSE)),
+            // A long press's start delay is its hold, taken above.
+            delay_start: delay_start.filter(|_| !matches!(press, Press::Long(_))).unwrap_or_default(),
+            delay_end: delay_end.filter(|_| !one_shot).unwrap_or_default(),
+            press,
+            actions,
+            pulse,
+        })
+    }
+
+    /// Whether it does anything but follow the input.
+    fn timed(&self) -> bool {
+        self.press != Press::Full || !self.delay_start.is_zero() || !self.delay_end.is_zero()
+            || self.toggle || self.cycle || self.repeat.is_some()
+    }
+}
+
 type Binding = Vec<Activator>;
+
+// ------------------------------------------------------------------ presses on their own
+
+/// One digital input's activators apart from the engine, timed as the engine
+/// times them, for a reader with commands of its own: steamclient answers a
+/// game's actions and remaps its pad buttons with this.
+#[derive(Debug)]
+pub struct Presses<T>(Vec<Activator<T>>);
+
+/// What one controller's input remembers for [`Presses`].
+#[derive(Debug, Clone, Default)]
+pub struct PressState {
+    binding: BindingState,
+    /// Where this state's clock starts.
+    origin: Option<std::time::Instant>,
+}
+
+impl<T> Presses<T> {
+    /// The activators of a layout's input whose commands `select` takes.
+    pub fn of(input: &Obj, mut select: impl FnMut(Output) -> Option<T>) -> Self {
+        let mut unsupported = BTreeSet::new();
+        Self(input.obj("activators").into_iter().flat_map(Obj::iter).filter_map(|(name, raw)| {
+            let node = raw.as_obj()?;
+            let actions: Vec<T> = crate::controller::activator_commands(node)
+                .filter_map(Output::parse).filter_map(&mut select).collect();
+            if actions.is_empty() {
+                return None;
+            }
+            Activator::new(name, node, actions, &mut unsupported)
+        }).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether it does anything but follow the input.
+    pub fn timed(&self) -> bool {
+        self.0.iter().any(Activator::timed)
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().flat_map(|activator| &activator.actions)
+    }
+
+    /// Advance to `now` with the input `down` or not, and give each command that is on.
+    pub fn step(&self, state: &mut PressState, down: bool, now: std::time::Instant, mut on: impl FnMut(&T)) {
+        let since = now.saturating_duration_since(*state.origin.get_or_insert(now));
+        state.binding.step(&self.0, down, None, since, &PadInput::default(), |action, _| on(action));
+    }
+}
 
 #[derive(Debug)]
 struct Group {
@@ -836,31 +945,6 @@ impl References<'_> {
     }
 
     fn activator(&self, name: &str, node: &Obj, unsupported: &mut BTreeSet<String>) -> Option<Activator> {
-        let settings = Settings::of(node);
-        let press = match name.to_ascii_lowercase().as_str() {
-            "full_press" => Press::Full,
-            "soft_press" => Press::Soft(SoftPress {
-                threshold: settings.number("activation_threshold").map_or(SOFT_PRESS_THRESHOLD, |v| v / FULL_SCALE),
-                style: TriggerStyle::from_number(settings.number("soft_press_sytle")),
-                invert: settings.flag("edge_binding_invert"),
-            }),
-            "start_press" => Press::Start,
-            "release" => Press::Release,
-            "long_press" => Press::Long(settings.millis("long_press_time").unwrap_or(LONG_PRESS)),
-            "double_press" => Press::Double(settings.millis("double_tap_time")
-                .or_else(|| settings.millis("doubetap_max_duration")).unwrap_or(DOUBLE_PRESS)),
-            "chord" => match settings.text("gyro_ratchet_button_mask").and_then(|m| m.parse().ok()).filter(|m| *m != 0) {
-                Some(mask) => Press::Chord { mask, all: settings.flag("gyro_ratchet_button_requireany_or_all") },
-                None => {
-                    unsupported.insert("chord without a partner button".into());
-                    return None;
-                }
-            },
-            _ => {
-                unsupported.insert(format!("activator \"{name}\""));
-                return None;
-            }
-        };
         let mut actions = Vec::new();
         for command in blocks(node, "bindings").flat_map(Obj::iter)
             .filter(|(k, _)| k.eq_ignore_ascii_case("binding")).filter_map(|(_, v)| v.as_str())
@@ -876,17 +960,7 @@ impl References<'_> {
                 Err(what) => { unsupported.insert(what); }
             }
         }
-        (!actions.is_empty()).then(|| Activator {
-            interruptable: settings.number("interruptable").map_or(press == Press::Full, |v| v != 0.0),
-            toggle: settings.flag("toggle"),
-            cycle: settings.flag("cycle"),
-            repeat: settings.flag("hold_repeats")
-                .then(|| settings.millis("repeat_rate").unwrap_or(REPEAT).max(PULSE)),
-            delay_start: settings.millis("delay_start").unwrap_or_default(),
-            delay_end: settings.millis("delay_end").unwrap_or_default(),
-            press,
-            actions,
-        })
+        (!actions.is_empty()).then(|| Activator::new(name, node, actions, unsupported)).flatten()
     }
 }
 
@@ -1840,9 +1914,16 @@ impl ActivatorState {
     }
 
     /// Returns (output is on, output has just come on).
-    fn step(&mut self, activator: &Activator, wanted: bool, pulse: bool, now: Duration) -> (bool, bool) {
+    /// `abandoned`: the input was let go, so a press still waiting out its
+    /// start delay never happens.
+    fn step<A>(&mut self, activator: &Activator<A>, wanted: bool, pulse: bool, abandoned: bool, now: Duration) -> (bool, bool) {
+        if abandoned && self.edges.iter().any(|&(at, on)| on && at > now) {
+            self.edges.retain(|&(at, _)| at <= now);
+            self.pulse = None;
+            self.wanted = self.edges.back().map_or(self.gate, |&(_, on)| on);
+        }
         if pulse {
-            self.pulse = Some(now + PULSE);
+            self.pulse = Some(now + activator.pulse);
         }
         self.pulse = self.pulse.filter(|end| now < *end);
         let wanted = wanted || self.pulse.is_some();
@@ -1899,8 +1980,8 @@ impl BindingState {
     }
 
     /// `depth` is how far the input is pulled or pushed, if it can be part of the way.
-    fn step(&mut self, binding: &Binding, down: bool, depth: Option<f32>, now: Duration, pad: &PadInput,
-        mut emit: impl FnMut(&Action, bool)) {
+    fn step<A>(&mut self, binding: &[Activator<A>], down: bool, depth: Option<f32>, now: Duration, pad: &PadInput,
+        mut emit: impl FnMut(&A, bool)) {
         self.activators.resize_with(binding.len(), Default::default);
         // A digital input has no part way, so its soft press is its press.
         let mut exclusive = false;
@@ -1959,7 +2040,9 @@ impl BindingState {
                 Press::Chord { .. } => (down && self.chorded, false),
                 Press::Soft(_) => (soft == Some(true), false),
             };
-            let (on, fired) = state.step(activator, wanted, pulse, now);
+            // A tap decided on release is not the press the delay was waiting on.
+            let abandoned = released && matches!(activator.press, Press::Full | Press::Start | Press::Long(_));
+            let (on, fired) = state.step(activator, wanted, pulse, abandoned, now);
             if !on {
                 continue;
             }
