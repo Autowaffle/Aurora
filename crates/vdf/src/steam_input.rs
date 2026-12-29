@@ -931,7 +931,7 @@ impl Layout {
     /// Whether any part of the layout needs a keyboard or mouse.
     pub fn uses_keyboard_or_mouse(&self) -> bool {
         self.bindings.iter().flatten().flat_map(|a| &a.actions)
-            .any(|a| matches!(a, Action::Key(_) | Action::Mouse(_) | Action::Wheel(_)))
+            .any(|a| matches!(a, Action::Key(_) | Action::Mouse(_) | Action::Wheel(_) | Action::System(System::Keyboard)))
             || self.analog_overrides.iter().any(|(_, a)| a.moves_mouse())
             || self.uses().iter().any(|&(source, group)| self.analog(source, group, &self.groups[group].settings).moves_mouse())
     }

@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 client.workspace = true
+vdf.workspace = true
 extensions.workspace = true
 plugins.workspace = true
 store.workspace = true

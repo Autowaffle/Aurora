@@ -5627,6 +5627,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ui",
+ "vdf",
  "video",
  "wayland-backend",
  "wayland-client",

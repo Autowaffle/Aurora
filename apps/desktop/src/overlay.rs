@@ -25,6 +25,7 @@ use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
+mod controller_menu;
 
 /// The overlay's windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -727,6 +728,19 @@ mod linux_tests {
 
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    for command in client::take_layout_commands() {
+        use vdf::steam_input::System;
+        match command {
+            System::Screenshot => app.overlay.take_shot_requested = true,
+            System::QuitGame => {
+                if let Some((app_id, _)) = app.overlay.game {
+                    app.client.send(Command::StopGame { app_id });
+                }
+            }
+            // The layout shows its keyboard itself.
+            System::Keyboard => {}
+        }
+    }
     // Always drain completed background screenshot saves even if the game has
     // already disconnected, associating gallery invalidation with the originating game.
     let now = ctx.input(|i| i.time);
@@ -851,7 +865,8 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let active = app.overlay.open;
     let fps_visible = app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some();
     let has_toasts = !app.toasts.is_empty();
-    let draw = active || app.overlay.any_pinned() || fps_visible || has_toasts || app.overlay.achievement_notifications.visible();
+    let draw = active || app.overlay.any_pinned() || fps_visible || has_toasts || app.overlay.achievement_notifications.visible()
+        || client::layout_menu().is_some();
     let mut close = false;
     s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active));
     if !app.overlay.pending_steam_links.is_empty() {
@@ -1220,6 +1235,9 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     let ctx = ui.ctx().clone();
     fps_hud(app, &ctx, t);
     toasts_hud(app, &ctx, t);
+    if !active && let Some(menu) = client::layout_menu() {
+        controller_menu::show(&ctx, t, &menu);
+    }
     if app.prefs.toast_notifications && app.overlay.enabled {
         app.overlay.achievement_notifications.show(&ctx, t);
     }

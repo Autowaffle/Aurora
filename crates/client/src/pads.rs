@@ -827,6 +827,45 @@ static SUMMARY: OnceLock<Mutex<ConnectedPadSummary>> = OnceLock::new();
 static SUMMARY_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UI_LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FORCE_RESCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What running layouts ask the app to show and do.
+static LAYOUT_UI: Mutex<LayoutUi> = Mutex::new(LayoutUi { menus: BTreeMap::new(), commands: Vec::new() });
+
+struct LayoutUi {
+    /// The on-screen menu of each controller that has one up.
+    menus: BTreeMap<u32, vdf::steam_input::Menu>,
+    commands: Vec<vdf::steam_input::System>,
+}
+
+fn layout_ui() -> std::sync::MutexGuard<'static, LayoutUi> {
+    LAYOUT_UI.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The menu a controller layout has on screen.
+pub fn layout_menu() -> Option<vdf::steam_input::Menu> {
+    layout_ui().menus.values().next().cloned()
+}
+
+/// The system commands pressed since the last call.
+pub fn take_layout_commands() -> Vec<vdf::steam_input::System> {
+    std::mem::take(&mut layout_ui().commands)
+}
+
+/// Returns whether the app has something new to look at.
+#[cfg(target_os = "linux")]
+fn publish_layout_ui(pad: u32, menu: Option<vdf::steam_input::Menu>, commands: Vec<vdf::steam_input::System>) -> bool {
+    let mut ui = layout_ui();
+    let changed = !commands.is_empty() || ui.menus.get(&pad) != menu.as_ref();
+    ui.commands.extend(commands);
+    // Nothing takes them while no app is showing a game.
+    let excess = ui.commands.len().saturating_sub(8);
+    ui.commands.drain(..excess);
+    match menu {
+        Some(menu) => ui.menus.insert(pad, menu),
+        None => ui.menus.remove(&pad),
+    };
+    changed
+}
+
 static TEST_RUMBLE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LAUNCHER_SUB: OnceLock<Mutex<Option<std::sync::mpsc::Sender<LauncherPadFrame>>>> = OnceLock::new();
 static VPAD_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1132,6 +1171,8 @@ mod platform {
 
     /// The layout a controller runs, and what it needs besides the virtual pad.
     struct Translation {
+        /// The controller's SDL id.
+        pad: u32,
         /// The [`HOST_PADS`] revision this was made from.
         revision: u64,
         host: HostPad,
@@ -1141,12 +1182,12 @@ mod platform {
     }
 
     impl Translation {
-        fn new(revision: u64, host: HostPad) -> Self {
+        fn new(pad: u32, revision: u64, host: HostPad) -> Self {
             let layout = host.layout.clone().unwrap_or_else(|| Arc::new(Layout::gamepad()));
             let keyboard = layout.uses_keyboard_or_mouse().then(VirtualKeyboardMouse::create).and_then(|made| {
                 made.inspect_err(|e| tracing::warn!("controllers: no virtual keyboard and mouse for this layout: {e}")).ok()
             });
-            Self { revision, host, engine: Engine::new(layout), started: Instant::now(), keyboard }
+            Self { pad, revision, host, engine: Engine::new(layout), started: Instant::now(), keyboard }
         }
 
         fn preferences(&self, cal: &PadCalibration) -> Preferences {
@@ -1162,7 +1203,10 @@ mod platform {
         }
 
         fn step(&mut self, pad: &PadInput, cal: &PadCalibration) -> crate::vpad::VirtualPadState {
-            let out = self.engine.step(pad, &self.preferences(cal), self.started.elapsed());
+            let mut out = self.engine.step(pad, &self.preferences(cal), self.started.elapsed());
+            if super::publish_layout_ui(self.pad, out.menu.take(), std::mem::take(&mut out.commands)) {
+                crate::ingame::wake();
+            }
             if let Some(keyboard) = &mut self.keyboard
                 && let Err(e) = keyboard.update(&out)
             {
@@ -1180,6 +1224,14 @@ mod platform {
                 ry: axis(out.right[1]),
                 lt: trigger(out.triggers[0]),
                 rt: trigger(out.triggers[1]),
+            }
+        }
+    }
+
+    impl Drop for Translation {
+        fn drop(&mut self) {
+            if super::publish_layout_ui(self.pad, None, Vec::new()) {
+                crate::ingame::wake();
             }
         }
     }
@@ -1475,7 +1527,7 @@ mod platform {
                             let host = HOST_PADS.lock().unwrap_or_else(|e| e.into_inner()).pads.as_ref()
                                 .and_then(|pads| pads.get(&pad_id).cloned()).unwrap_or_default();
                             o.translation = None; // Its keyboard goes before the next one comes.
-                            o.translation = Some(Translation::new(host_revision, host));
+                            o.translation = Some(Translation::new(o.id, host_revision, host));
                         }
                         let translation = o.translation.as_mut().expect("made above");
                         let input = PadInput {
