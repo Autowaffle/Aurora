@@ -2496,7 +2496,11 @@ impl Library {
         // Run Windows programs under Proton and native games directly.
         match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id, client::app_proton(g.id).as_deref()) {
             Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
+                let game = ctx.other_game();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    drop(game);
+                });
             }
             Err(e) => {
                 ctx.toast(e);

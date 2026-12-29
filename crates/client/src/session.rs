@@ -537,6 +537,9 @@ struct Online {
     licenses: Vec<pics::License>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
+    /// The usual speed limit and the one while a game runs (KB/s, 0 = none).
+    limit_kbps: u64,
+    gameplay_limit_kbps: u64,
     /// Every download goes through this, so a limit change reaches them all.
     limiter: std::sync::Arc<depot::Limiter>,
     concurrency: u32,
@@ -671,6 +674,8 @@ async fn online(
         licenses: Vec::new(),
         verifying: HashMap::new(),
         active: None,
+        limit_kbps: 0,
+        gameplay_limit_kbps: 0,
         limiter: Default::default(),
         concurrency: 16,
         refresh_token: account.refresh_token.clone(),
@@ -884,6 +889,8 @@ async fn online(
     }
 
     loop {
+        // Any event below may have started or ended a game, or moved a limit.
+        st.update_limit();
         let conn = st.conn.clone();
         tokio::select! {
             p = events.recv() => match p {
@@ -1718,10 +1725,13 @@ async fn online(
                     st.save_downloads();
                     sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
                 }
-                Some(Command::DownloadLimits { limit_kbps, concurrency }) => {
-                    st.limiter.set(limit_kbps);
+                Some(Command::DownloadLimits { limit_kbps, gameplay_limit_kbps, concurrency }) => {
+                    st.limit_kbps = limit_kbps;
+                    st.gameplay_limit_kbps = gameplay_limit_kbps;
                     st.concurrency = concurrency.clamp(1, 64);
                 }
+                // Nothing to do here: the limit is worked out at the top of the loop.
+                Some(Command::OtherGamesChanged) => {}
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, sink),
                 Some(Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags }) => {
                     st.workshop_query(request_id, app_id, query_type, page, search, days, tags, sink)
@@ -2404,6 +2414,15 @@ impl Online {
             if *id == app_id {
                 f(p);
             }
+        }
+    }
+
+    fn update_limit(&self) {
+        let playing = !self.running.is_empty() || crate::other_games_running();
+        let limit = effective_limit(self.limit_kbps, self.gameplay_limit_kbps, playing);
+        if self.limiter.kbps() != limit {
+            tracing::info!("download speed limit: {limit} KB/s (0 = none), game running: {playing}");
+            self.limiter.set(limit);
         }
     }
 
@@ -4453,6 +4472,32 @@ async fn sync_installed(
     let Some(library) = library else { return };
     let result = crate::workshop::sync(&conn, me, app_id, &library, cell, items, options).await;
     sink(Event::WorkshopSync { app_id, result });
+}
+
+/// The limit that applies now (KB/s, 0 = none). While a game runs, the lower
+/// of the usual and the gameplay limit: the gameplay one never speeds up.
+fn effective_limit(usual: u64, gameplay: u64, playing: bool) -> u64 {
+    match (playing, usual, gameplay) {
+        (false, _, _) | (true, _, 0) => usual,
+        (true, 0, _) => gameplay,
+        (true, _, _) => usual.min(gameplay),
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::effective_limit;
+
+    #[test]
+    fn gameplay_limit_applies_only_while_playing_and_only_lowers() {
+        assert_eq!(effective_limit(0, 5_000, false), 0);
+        assert_eq!(effective_limit(20_000, 5_000, false), 20_000);
+        assert_eq!(effective_limit(0, 5_000, true), 5_000);
+        assert_eq!(effective_limit(20_000, 5_000, true), 5_000);
+        assert_eq!(effective_limit(2_000, 5_000, true), 2_000);
+        assert_eq!(effective_limit(2_000, 0, true), 2_000);
+        assert_eq!(effective_limit(0, 0, true), 0);
+    }
 }
 
 /// "+connect_lobby <id>" in a connect string or command line → the lobby.
