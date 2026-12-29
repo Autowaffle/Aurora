@@ -42,6 +42,12 @@ const SPRING_TIME: f32 = 0.1;
 const GLIDE_TIME: [f32; 3] = [1.0, 0.4, 0.15];
 /// Adaptive centering's range where the layout names none, as a share of the pad's radius.
 const ADAPTIVE_RANGE: f32 = 0.6;
+/// The screen's shape, which mouse region needs to draw a circle.
+const SCREEN_ASPECT: f32 = 16.0 / 9.0;
+/// A mouse region's radius at size 100, as a share of the screen's height.
+const REGION_RADIUS: f32 = 0.5;
+/// The longest a camera command may take, whatever a layout says.
+const LONGEST_TURN: Duration = Duration::from_secs(5);
 /// How much trigger dampening takes off where the layout names no amount, in percent.
 const DAMPENING_AMOUNT: f32 = 50.0;
 /// The guide button among [`PadInput::buttons`].
@@ -81,6 +87,10 @@ pub struct PadInput {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PadOutput {
+    /// Where to put the mouse pointer, as shares of the screen from its top left.
+    pub pointer: Option<[f32; 2]>,
+    /// The colour to give the controller's light.
+    pub led: Option<[u8; 3]>,
     pub buttons: u16,
     pub left: [f32; 2],
     pub right: [f32; 2],
@@ -105,6 +115,7 @@ pub enum System {
     Screenshot,
     Keyboard,
     QuitGame,
+    ToggleRumble,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,6 +596,16 @@ enum Action {
     ChangeSet(usize),
     NextSet,
     PreviousSet,
+    /// Put the pointer somewhere. Going back afterwards needs to know where it
+    /// was, which nothing outside the desktop can ask.
+    MoveTo { at: [f32; 2], returns: bool },
+    /// Move the mouse by a number of pixels.
+    MoveBy([f32; 2]),
+    /// Look all the way up or down by `dip` degrees, wait, then come back by `level`.
+    CameraReset { dip: f32, wait: Duration, level: f32 },
+    /// Turn the camera by so many degrees over a time.
+    Spin { degrees: f32, time: Duration },
+    Light([u8; 3]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -658,6 +679,40 @@ enum Analog {
     Flick(FlickStick),
     /// A trackpad that steers a stick by how fast the finger moves.
     PadStick(Response, usize),
+    /// Holds the pointer where the stick or finger is within part of the screen.
+    Region(Region),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Region {
+    center: [f32; 2],
+    /// Across and down, as shares of the screen.
+    radius: [f32; 2],
+    response: Response,
+}
+
+impl Region {
+    fn from_settings(settings: &Settings) -> Self {
+        let percent = |key, default: f32| settings.number(key).unwrap_or(default).clamp(0.0, 1000.0) / 100.0;
+        let radius = REGION_RADIUS * percent("scale", 100.0);
+        let sign = |key| if settings.flag(key) { -1.0 } else { 1.0 };
+        let mut response = Response::from_settings(settings);
+        // The sizes belong to the region; the response only flips.
+        response.scale = [sign("invert_x"), sign("invert_y")];
+        Self {
+            center: [percent("position_x", 50.0), percent("position_y", 50.0)].map(|v| v.min(1.0)),
+            radius: [
+                radius / SCREEN_ASPECT * percent("sensitivity_horiz_scale", 100.0),
+                radius * percent("sensitivity_vert_scale", 100.0),
+            ],
+            response,
+        }
+    }
+
+    fn at(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let way = [x, -y];
+        std::array::from_fn(|i| (self.center[i] + way[i] * self.radius[i]).clamp(0.0, 1.0))
+    }
 }
 
 /// A layout ready to run.
@@ -755,6 +810,8 @@ impl References<'_> {
                     "screenshot" => Ok(Action::System(System::Screenshot)),
                     "show_keyboard" => Ok(Action::System(System::Keyboard)),
                     "quit_application" => Ok(Action::System(System::QuitGame)),
+                    "toggle_rumble" => Ok(Action::System(System::ToggleRumble)),
+                    _ if let Some(action) = argument_action(&first, raw) => Ok(action),
                     "change_preset" if number == CHANGE_PRESET_NEXT => Ok(Action::NextSet),
                     "change_preset" if number == CHANGE_PRESET_PREVIOUS => Ok(Action::PreviousSet),
                     "change_preset" => target(false).map(Action::ChangeSet),
@@ -803,7 +860,12 @@ impl References<'_> {
             .filter(|c| !c.trim().is_empty())
         {
             match self.action(command) {
-                Ok(action) => actions.push(action),
+                Ok(action) => {
+                    if matches!(action, Action::MoveTo { returns: true, .. }) {
+                        unsupported.insert("returning the cursor after moving it".into());
+                    }
+                    actions.push(action);
+                }
                 Err(what) => { unsupported.insert(what); }
             }
         }
@@ -839,6 +901,33 @@ fn label(input: &Obj) -> String {
         }
     }
     fallback
+}
+
+/// Commands that come with numbers: `controller_action <name> <numbers...>`.
+fn argument_action(name: &str, raw: &str) -> Option<Action> {
+    let numbers: Vec<f32> = raw.split_whitespace().skip(2).map_while(|word| word.parse().ok()).collect();
+    let millis = |ms: f32| Duration::from_millis(ms.max(0.0) as u64).min(LONGEST_TURN);
+    Some(match (name, numbers.as_slice()) {
+        // Across and down as parts of 32767, then whether to go back.
+        ("mouse_position", &[x, y, ref rest @ ..]) => Action::MoveTo {
+            at: [x, y].map(|v| (v / FULL_SCALE).clamp(0.0, 1.0)),
+            returns: rest.first().is_some_and(|r| *r != 0.0),
+        },
+        ("mouse_delta", &[x, y, ..]) => Action::MoveBy([x, y]),
+        // In the order Steam's screen describes it: down angle, wait, back angle.
+        ("camera_reset", &[dip, wait, level, ..]) => Action::CameraReset { dip, wait: millis(wait), level },
+        // The angle and the time it takes. The order is assumed from Steam's screen.
+        ("dots_per_360_calibration_spin", &[degrees, ms, ..]) => Action::Spin { degrees, time: millis(ms) },
+        // Red, green, blue, brightness, saturation and which kind of colour.
+        ("set_led", &[red, green, blue, brightness, saturation, kind]) if kind != 0.0 => {
+            let share = |v: f32| (v / 100.0).clamp(0.0, 1.0);
+            let top = red.max(green).max(blue);
+            Action::Light([red, green, blue].map(|c| {
+                ((top - (top - c) * share(saturation)) * share(brightness)).clamp(0.0, 255.0) as u8
+            }))
+        }
+        _ => return None,
+    })
 }
 
 fn digital_action(output: &Output) -> Option<Action> {
@@ -973,9 +1062,18 @@ impl Layout {
     /// Whether any part of the layout needs a keyboard or mouse.
     pub fn uses_keyboard_or_mouse(&self) -> bool {
         self.bindings.iter().flatten().flat_map(|a| &a.actions)
-            .any(|a| matches!(a, Action::Key(_) | Action::Mouse(_) | Action::Wheel(_) | Action::System(System::Keyboard)))
+            .any(|a| matches!(a, Action::Key(_) | Action::Mouse(_) | Action::Wheel(_) | Action::System(System::Keyboard)
+                | Action::MoveTo { .. } | Action::MoveBy(_) | Action::CameraReset { .. } | Action::Spin { .. }))
             || self.analog_overrides.iter().any(|(_, a)| a.moves_mouse())
             || self.uses().iter().any(|&(source, group)| self.analog(source, group, &self.groups[group].settings).moves_mouse())
+    }
+
+    /// Whether it puts the pointer at places on the screen, which takes a device of its own.
+    pub fn uses_pointer_position(&self) -> bool {
+        self.bindings.iter().flatten().flat_map(|a| &a.actions).any(|a| matches!(a, Action::MoveTo { .. }))
+            || self.uses().iter().any(|&(source, group)| {
+                matches!(self.analog(source, group, &self.groups[group].settings), Analog::Region(_))
+            })
     }
 
     /// Every group the layout can put on a source: from its sets and layers, then through mode shifts.
@@ -1057,8 +1155,12 @@ impl Layout {
             "radial_menu" | "touch_menu" | "hotbar" => source.is_stick() || source.is_pad() || source == Source::Dpad,
             "absolute_mouse" | "relative_mouse" => source.is_stick() || source.is_pad() || source == Source::Gyro,
             "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
+            "mouse_region" => source.is_stick() || source.is_pad(),
             _ => false,
         };
+        if known && mode == "mouse_region" && group.settings.flag("teleport_stop") {
+            return Some("returning the cursor after a mouse region".into());
+        }
         (!known).then(|| format!("mode \"{mode}\" on {}", source.label()))
     }
 
@@ -1113,6 +1215,7 @@ impl Layout {
             "absolute_mouse" | "relative_mouse" if source.is_pad() => Analog::PadMouse(speed),
             "absolute_mouse" | "relative_mouse" | "gyro_to_mouse" if source == Source::Gyro => Analog::GyroMouse(speed),
             "flickstick" if source.is_stick() || source.is_pad() => Analog::Flick(FlickStick::from_settings(settings)),
+            "mouse_region" if source.is_stick() || source.is_pad() => Analog::Region(Region::from_settings(settings)),
             _ => Analog::None,
         }
     }
@@ -1120,7 +1223,7 @@ impl Layout {
 
 impl Analog {
     fn moves_mouse(self) -> bool {
-        matches!(self, Self::StickMouse(..) | Self::PadMouse(_) | Self::GyroMouse(_) | Self::Flick(_))
+        matches!(self, Self::StickMouse(..) | Self::PadMouse(_) | Self::GyroMouse(_) | Self::Flick(_) | Self::Region(_))
     }
 }
 
@@ -1983,6 +2086,33 @@ fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadI
     1.0 - (settings.number("mouse_trigger_clamp_amount").unwrap_or(DAMPENING_AMOUNT) / 100.0).clamp(0.0, 1.0)
 }
 
+/// Camera movement a command still owes, spread over its time.
+#[derive(Debug, Clone, Copy)]
+struct Turn {
+    start: Duration,
+    time: Duration,
+    /// Pixels in all.
+    all: [f32; 2],
+    done: f32,
+}
+
+impl Turn {
+    fn new(start: Duration, time: Duration, all: [f32; 2]) -> Self {
+        Self { start, time, all, done: 0.0 }
+    }
+
+    /// Adds what is due to `motion`, and says whether that was the last of it.
+    fn step(&mut self, now: Duration, motion: &mut [f32; 2]) -> bool {
+        if now < self.start {
+            return false;
+        }
+        let part = if self.time.is_zero() { 1.0 } else { ((now - self.start).as_secs_f32() / self.time.as_secs_f32()).min(1.0) };
+        (0..2).for_each(|i| motion[i] += self.all[i] * (part - self.done));
+        self.done = part;
+        part >= 1.0
+    }
+}
+
 // ------------------------------------------------------------------ engine
 
 /// One source as the current action set, layers and mode shifts have it.
@@ -2022,6 +2152,9 @@ pub struct Engine {
     chording: bool,
     last_step: Option<Duration>,
     motions: HashMap<Source, Motion>,
+    /// Sources running a mouse region, and whether theirs was away from rest.
+    regions: HashMap<Source, bool>,
+    turns: Vec<Turn>,
     gyro_button: bool,
     gyro_toggled: bool,
 }
@@ -2046,6 +2179,8 @@ impl Engine {
             chording: false,
             last_step: None,
             motions: HashMap::new(),
+            regions: HashMap::new(),
+            turns: Vec::new(),
             gyro_button: false,
             gyro_toggled: false,
         };
@@ -2151,6 +2286,8 @@ impl Engine {
         }
         let layout = self.layout.clone();
         let depths = self.depths(pad, &down);
+        let dots = self.dots_per_degree();
+        let mut turns = Vec::new();
         let (mut shifts, mut held_layers, mut changes) = (Vec::new(), Vec::new(), Vec::new());
         for (index, state) in self.states.iter_mut().enumerate() {
             let depth = depths.get(&index).copied();
@@ -2165,6 +2302,19 @@ impl Engine {
                 Action::Mouse(button) => { out.mouse_buttons.insert(*button); }
                 Action::Wheel(notches) => out.wheel += if fired { i32::from(*notches) } else { 0 },
                 Action::ModeShift(source, group) => shifts.push((*source, *group)),
+                &Action::MoveTo { at, .. } => if fired { out.pointer = Some(at) },
+                Action::MoveBy([x, y]) => if fired {
+                    out.motion[0] += x;
+                    out.motion[1] += y;
+                },
+                &Action::CameraReset { dip, wait, level } => if fired {
+                    turns.push(Turn::new(now, Duration::ZERO, [0.0, -dip * dots]));
+                    turns.push(Turn::new(now + wait, Duration::ZERO, [0.0, level * dots]));
+                },
+                &Action::Spin { degrees, time } => if fired {
+                    turns.push(Turn::new(now, time, [degrees * dots, 0.0]));
+                },
+                &Action::Light(colour) => if fired { out.led = Some(colour) },
                 Action::System(command) => {
                     if fired { out.commands.push(*command) }
                 }
@@ -2175,6 +2325,8 @@ impl Engine {
             });
         }
         self.run_analog(pad, preferences, elapsed, now, &mut out);
+        self.turns.append(&mut turns);
+        self.turns.retain_mut(|turn| !turn.step(now, &mut out.motion));
         out.menu = self.menu(now);
         self.apply_changes(changes, shifts, held_layers);
         if let Some(at) = out.commands.iter().position(|c| *c == System::Keyboard) {
@@ -2185,6 +2337,12 @@ impl Engine {
             self.ignore_held(pad);
         }
         out
+    }
+
+    /// Mouse pixels in a degree of camera, as flick stick and gyro have it set.
+    fn dots_per_degree(&self) -> f32 {
+        let set = self.view.values().find_map(|view| view.settings.number("flickstick_rotation_sensitivity"));
+        set.unwrap_or(FLICK_DOTS) / 360.0
     }
 
     /// How far each input with a soft press is pulled or pushed, by binding.
@@ -2222,6 +2380,8 @@ impl Engine {
         self.menus.clear();
         self.pulls = Default::default();
         self.motions.clear();
+        self.regions.clear();
+        self.turns.clear();
     }
 
     fn apply_changes(&mut self, changes: Vec<Action>, shifts: Vec<(Source, usize)>, held_layers: Vec<usize>) {
@@ -2360,6 +2520,7 @@ impl Engine {
         let mut sticks = [[0.0f32; 2]; 2];
         self.flicks.retain(|source, _| self.view.get(source).is_some_and(|view| matches!(view.analog, Analog::Flick(_))));
         self.motions.retain(|source, _| self.view.contains_key(source));
+        self.regions.retain(|source, _| self.view.get(source).is_some_and(|view| matches!(view.analog, Analog::Region(_))));
         for (&source, view) in &self.view {
             let preference = match source {
                 Source::LeftStick => preferences.left_deadzone,
@@ -2417,6 +2578,19 @@ impl Engine {
                     let motion = self.motions.entry(source).or_default();
                     let v = motion.camera(&view.settings, pad.touch_on(source).filter(|t| t.down), seconds, now);
                     push(side, response.stick(v, preference));
+                }
+                Analog::Region(region) => {
+                    let started = !self.regions.contains_key(&source);
+                    let touched = pad.touch_on(source).is_some_and(|t| t.down);
+                    let v = if source.is_pad() { region.response.stick(vector(), 0.0) } else { region.response.stick(vector(), preference) };
+                    let away = if source.is_pad() { touched } else { v != [0.0; 2] };
+                    let was = self.regions.insert(source, away).unwrap_or(false);
+                    if away {
+                        out.pointer = Some(region.at(v));
+                    } else if (was && source.is_stick()) || (started && view.settings.flag("teleport_start")) {
+                        // A stick let go is back in the middle; a lifted finger leaves the pointer be.
+                        out.pointer = Some(region.center);
+                    }
                 }
                 Analog::GyroMouse(speed) => {
                     if let Some([pitch, yaw, _]) = pad.gyro.filter(|_| gyro_on) {

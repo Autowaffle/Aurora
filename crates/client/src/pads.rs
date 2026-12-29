@@ -517,6 +517,7 @@ mod sdl_dyn {
         pub button: unsafe extern "C" fn(Gp, i32) -> bool,
         pub axis: unsafe extern "C" fn(Gp, i32) -> i16,
         pub rumble: unsafe extern "C" fn(Gp, u16, u16, u32) -> bool,
+        pub set_led: Option<unsafe extern "C" fn(Gp, u8, u8, u8) -> bool>,
         pub has_sensor: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub set_sensor_enabled: Option<unsafe extern "C" fn(Gp, i32, bool) -> bool>,
         pub get_sensor_data: Option<unsafe extern "C" fn(Gp, i32, *mut f32, i32) -> bool>,
@@ -611,6 +612,7 @@ mod sdl_dyn {
             button: f!("SDL_GetGamepadButton"),
             axis: f!("SDL_GetGamepadAxis"),
             rumble: f!("SDL_RumbleGamepad"),
+            set_led: opt!("SDL_SetGamepadLED"),
             has_sensor: opt!("SDL_GamepadHasSensor"),
             set_sensor_enabled: opt!("SDL_SetGamepadSensorEnabled"),
             get_sensor_data: opt!("SDL_GetGamepadSensorData"),
@@ -806,6 +808,13 @@ mod sdl_dyn {
             out[1].click = right_btn || (touchpad_btn && out[1].down && !out[0].down);
         }
         out
+    }
+
+    /// Colour the controller's light, where it has one.
+    pub fn set_light(sdl: &Sdl, gp: Gp, [red, green, blue]: [u8; 3]) {
+        if let Some(set) = sdl.set_led {
+            unsafe { set(gp, red, green, blue) };
+        }
     }
 
     pub fn touchpad_count(sdl: &Sdl, gp: Gp) -> i32 {
@@ -1252,6 +1261,10 @@ mod platform {
         engine: Engine,
         started: Instant,
         keyboard: Option<VirtualKeyboardMouse>,
+        /// A layout command switched rumble off.
+        quiet: bool,
+        /// A colour a layout command asked the controller's light for.
+        light: Option<[u8; 3]>,
     }
 
     impl Translation {
@@ -1259,12 +1272,13 @@ mod platform {
             let layout = host.layout.clone().unwrap_or_else(|| Arc::new(Layout::gamepad()));
             let chords = host.chords.clone();
             let keys = layout.uses_keyboard_or_mouse() || chords.as_ref().is_some_and(|c| c.uses_keyboard_or_mouse());
-            let keyboard = keys.then(VirtualKeyboardMouse::create).and_then(|made| {
+            let points = layout.uses_pointer_position() || chords.as_ref().is_some_and(|c| c.uses_pointer_position());
+            let keyboard = keys.then(|| VirtualKeyboardMouse::create(points)).and_then(|made| {
                 made.inspect_err(|e| tracing::warn!("controllers: no virtual keyboard and mouse for this layout: {e}")).ok()
             });
             let mut engine = Engine::new(layout);
             engine.set_chords(chords);
-            Self { pad, revision, host, engine, started: Instant::now(), keyboard }
+            Self { pad, revision, host, engine, started: Instant::now(), keyboard, quiet: false, light: None }
         }
 
         fn preferences(&self, cal: &PadCalibration) -> Preferences {
@@ -1281,6 +1295,12 @@ mod platform {
 
         fn step(&mut self, pad: &PadInput, cal: &PadCalibration) -> crate::vpad::VirtualPadState {
             let mut out = self.engine.step(pad, &self.preferences(cal), self.started.elapsed());
+            self.light = out.led.or(self.light);
+            out.commands.retain(|command| {
+                let rumble = *command == vdf::steam_input::System::ToggleRumble;
+                self.quiet ^= rumble;
+                !rumble
+            });
             if super::publish_layout_ui(self.pad, out.menu.take(), std::mem::take(&mut out.commands)) {
                 crate::ingame::wake();
             }
@@ -1627,7 +1647,10 @@ mod platform {
                             two_trackpads: sdl_dyn::touchpad_count(sdl, o.gp) > 1,
                         };
                         let _ = vp.update(translation.step(&input, &cal));
-                        let rumble_enabled = translation.host.calibration.rumble.unwrap_or(cal.rumble_enabled);
+                        if let Some(colour) = translation.light.take() {
+                            sdl_dyn::set_light(sdl, o.gp, colour);
+                        }
+                        let rumble_enabled = !translation.quiet && translation.host.calibration.rumble.unwrap_or(cal.rumble_enabled);
                         if let Some((low, high)) = vp.poll_rumble() {
                             if rumble_enabled {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };

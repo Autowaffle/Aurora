@@ -15,6 +15,11 @@ mod linux {
     const U: u32 = b'U' as u32;
     const EV_KEY: u16 = 1;
     const EV_REL: u16 = 2;
+    const EV_ABS: u16 = 3;
+    const ABS_X: u16 = 0;
+    const ABS_Y: u16 = 1;
+    /// The pointer device's range each way.
+    const ACROSS: i32 = 32767;
     const REL_X: u16 = 0;
     const REL_Y: u16 = 1;
     const REL_WHEEL: u16 = 8;
@@ -50,10 +55,13 @@ mod linux {
         held: BTreeSet<u16>,
         /// Movement smaller than a pixel, kept for the next step.
         remainder: [f32; 2],
+        /// A device of its own for putting the pointer at a place, and where it last did.
+        pointer: Option<(File, Option<[f32; 2]>)>,
     }
 
     impl VirtualKeyboardMouse {
-        pub fn create() -> io::Result<Self> {
+        /// `points` adds the device for layouts that put the pointer at places.
+        pub fn create(points: bool) -> io::Result<Self> {
             let file = open()?;
             let fd = file.as_raw_fd();
             // Marked like the virtual pads, so no reader takes it for a real device.
@@ -75,7 +83,8 @@ mod linux {
             }
             write_records(&file, std::slice::from_ref(&dev))?;
             checked(unsafe { libc::ioctl(fd, _IO(U, 1)) })?;
-            Ok(Self { file, held: BTreeSet::new(), remainder: [0.0; 2] })
+            let pointer = if points { Some((pointer()?, None)) } else { None };
+            Ok(Self { file, held: BTreeSet::new(), remainder: [0.0; 2], pointer })
         }
 
         pub fn update(&mut self, out: &PadOutput) -> io::Result<()> {
@@ -84,6 +93,14 @@ mod linux {
                 write_records(&self.file, &events)?;
             }
             (self.held, self.remainder) = (held, remainder);
+            if let Some((file, last)) = &mut self.pointer {
+                if out.pointer != *last
+                    && let Some(at) = out.pointer
+                {
+                    write_records(file, &placed(at))?;
+                }
+                *last = out.pointer;
+            }
             Ok(())
         }
     }
@@ -92,7 +109,52 @@ mod linux {
         fn drop(&mut self) {
             // The kernel lets go of held keys with the device.
             unsafe { libc::ioctl(self.file.as_raw_fd(), _IO(U, 2)) };
+            if let Some((file, _)) = &self.pointer {
+                unsafe { libc::ioctl(file.as_raw_fd(), _IO(U, 2)) };
+            }
         }
+    }
+
+    /// An absolute pointer, as virtual machines have: two axes and a button,
+    /// which is what makes the desktop take it for a mouse.
+    fn pointer() -> io::Result<File> {
+        let file = open()?;
+        let fd = file.as_raw_fd();
+        let phys = c"water-vpad/pointer";
+        checked(unsafe { libc::ioctl(fd, _IOW::<*const libc::c_char>(U, 108), phys.as_ptr()) })?;
+        let enable = |nr, bit: u16| checked(unsafe { libc::ioctl(fd, _IOW::<i32>(U, nr), libc::c_int::from(bit)) });
+        enable(100, EV_KEY)?;
+        enable(100, EV_ABS)?;
+        enable(101, BTN_MOUSE)?;
+        enable(103, ABS_X)?;
+        enable(103, ABS_Y)?;
+        let mut dev: uinput_user_dev = unsafe { std::mem::zeroed() };
+        dev.id = libc::input_id { bustype: 6, vendor: 0, product: 0, version: 1 };
+        for (dst, src) in dev.name.iter_mut().zip(b"Water controller pointer") {
+            *dst = *src as _;
+        }
+        dev.absmax[usize::from(ABS_X)] = ACROSS;
+        dev.absmax[usize::from(ABS_Y)] = ACROSS;
+        write_records(&file, std::slice::from_ref(&dev))?;
+        checked(unsafe { libc::ioctl(fd, _IO(U, 1)) })?;
+        Ok(file)
+    }
+
+    /// The events that move the pointer to `at`. The kernel drops an axis that
+    /// has not changed, though a real mouse may have moved since, so it steps
+    /// aside first.
+    fn placed(at: [f32; 2]) -> Vec<input_event> {
+        let [x, y] = at.map(|v| (v.clamp(0.0, 1.0) * ACROSS as f32).round() as i32);
+        let aside = |v: i32| if v > 0 { v - 1 } else { 1 };
+        [(aside(x), aside(y)), (x, y)].into_iter().flat_map(|(x, y)| {
+            [(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y), (0, 0, 0)]
+        })
+        .map(|(kind, code, value)| {
+            let mut event = unsafe { std::mem::zeroed::<input_event>() };
+            (event.type_, event.code, event.value) = (kind, code, value);
+            event
+        })
+        .collect()
     }
 
     fn events(held: &BTreeSet<u16>, remainder: [f32; 2], out: &PadOutput) -> (Vec<input_event>, BTreeSet<u16>, [f32; 2]) {
@@ -138,6 +200,11 @@ mod linux {
             let (third, held, _) = events(&held, rest, &PadOutput::default());
             assert_eq!(brief(&third), [(1, 17, 0), (1, 0x111, 0), (0, 0, 0)]);
             assert!(held.is_empty());
+        }
+
+        #[test]
+        fn a_place_is_sent_even_when_it_repeats() {
+            assert_eq!(brief(&placed([0.0, 1.0])), [(3, 0, 1), (3, 1, 32766), (0, 0, 0), (3, 0, 0), (3, 1, 32767), (0, 0, 0)]);
         }
 
         #[test]

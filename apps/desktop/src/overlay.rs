@@ -732,6 +732,8 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         use vdf::steam_input::System;
         match command {
             System::Screenshot => app.overlay.take_shot_requested = true,
+            // Handled where the controller is read.
+            System::ToggleRumble => {}
             System::QuitGame => {
                 if let Some((app_id, _)) = app.overlay.game {
                     app.client.send(Command::StopGame { app_id });
