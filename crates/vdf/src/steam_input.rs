@@ -108,7 +108,7 @@ pub struct Response {
     shape: Shape,
     inner: f32,
     outer: f32,
-    exponent: f32,
+    bend: f32,
     /// The curve follows the distance from the centre instead of each axis.
     circular: bool,
     anti_deadzone: f32,
@@ -118,20 +118,28 @@ pub struct Response {
     rotation: f32,
 }
 
-/// Exponent of each response curve. Steam names them without publishing
-/// numbers, so these are the values other Steam Input readers settled on:
-/// Linear, Aggressive, Relaxed, Wide, Extra Wide.
-const CURVES: [f32; 5] = [1.0, 0.5, 1.5, 2.0, 2.5];
+/// How far each of Steam's response curves bends (see [`curve`]): Linear,
+/// Aggressive, Relaxed, Wide, Extra Wide. Steam names them without publishing
+/// numbers; these were measured from the official client's virtual pad.
+const CURVES: [f32; 5] = [1.0, 0.35, 2.0, 7.0 / 3.0, 3.0];
 const CUSTOM_CURVE: usize = 5;
 
-fn curve_exponent(settings: &Settings) -> f32 {
+fn curve_bend(settings: &Settings) -> f32 {
     match settings.number("curve_exponent") {
+        // The custom slider runs the other way: 200 is a straight line.
         Some(n) if n == CUSTOM_CURVE as f32 => settings
             .number("custom_curve_exponent")
-            .map_or(1.0, |v| (v / 100.0).clamp(0.1, 10.0)),
+            .map_or(1.0, |v| 200.0 / v.clamp(1.0, 2000.0)),
         Some(n) if n >= 0.0 => CURVES.get(n as usize).copied().unwrap_or(1.0),
         _ => 1.0,
     }
+}
+
+/// Steam's response curve. Despite the setting's name it is no power curve,
+/// and it applies to the controller's own value, before the deadzones.
+fn curve(value: f32, bend: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value / (value + bend * (1.0 - value))
 }
 
 /// Stretch `inner..outer` to `0..1`.
@@ -168,7 +176,7 @@ impl Response {
             },
             inner: radius("deadzone_inner_radius", radius("deadzone", 0.0)),
             outer: radius("deadzone_outer_radius", 1.0),
-            exponent: curve_exponent(settings),
+            bend: curve_bend(settings),
             circular: settings.number("acceleration_axis_style") == Some(1.0),
             anti_deadzone: radius("anti_deadzone", 0.0),
             anti_deadzone_buffer: radius("anti_deadzone_buffer", 0.0),
@@ -191,11 +199,15 @@ impl Response {
         let v = [x * cos + y * sin, y * cos - x * sin];
         let (inner, outer) = self.radii(preference);
         let shape = if self.source == DeadzoneSource::Custom { self.shape } else { Shape::Circle };
-        let mut v = if shape == Shape::Circle {
+        // The curve comes first: along the radius where the player asked for that, else per axis.
+        let radial = |v: [f32; 2], length: &dyn Fn(f32) -> f32| {
             let distance = v[0].hypot(v[1]);
-            let length = remap(distance, inner, outer);
-            if length == 0.0 { return [0.0; 2] }
-            v.map(|a| a / distance * length)
+            let length = if distance > 0.0 { length(distance) } else { 0.0 };
+            if length == 0.0 { [0.0; 2] } else { v.map(|a| a / distance * length) }
+        };
+        let v = if self.circular { radial(v, &|d| curve(d, self.bend)) } else { v.map(|a| curve(a.abs(), self.bend).copysign(a)) };
+        let mut v = if shape == Shape::Circle {
+            radial(v, &|d| remap(d, inner, outer))
         } else {
             v.map(|a| remap(a.abs(), inner, outer).copysign(a))
         };
@@ -204,14 +216,6 @@ impl Response {
             if longest > 0.0 {
                 v = v.map(|a| (a * distance / longest).clamp(-1.0, 1.0));
             }
-        }
-        if self.circular {
-            let distance = v[0].hypot(v[1]);
-            if distance > 0.0 {
-                v = v.map(|a| a / distance * distance.min(1.0).powf(self.exponent));
-            }
-        } else {
-            v = v.map(|a| a.abs().powf(self.exponent).copysign(a));
         }
         let distance = v[0].hypot(v[1]);
         if self.anti_deadzone > 0.0 && distance > self.anti_deadzone_buffer {
@@ -223,7 +227,7 @@ impl Response {
 
     pub fn trigger(&self, value: f32, preference: f32) -> f32 {
         let (inner, outer) = self.radii(preference);
-        remap(value.clamp(0.0, 1.0), inner, outer).powf(self.exponent)
+        remap(curve(value, self.bend), inner, outer)
     }
 
     /// The stick response of a Steam group, for readers that only want the analog part.

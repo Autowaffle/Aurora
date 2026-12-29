@@ -93,9 +93,9 @@ fn applies_a_steam_stick_layout_exactly() {
     let out = rig.hold(left(0.5, 0.05), 2).left;
     near(out[0], 0.25);
     assert_eq!(out[1], 0.0);
-    // Full output from the outer radius (90%) on.
-    near(rig.hold(left(-0.91, 0.0), 2).left[0], -1.0);
-    assert!(rig.hold(left(-0.8, 0.0), 2).left[0] > -1.0);
+    // Full output once the curved value passes the outer radius (90%): the curve comes first.
+    near(rig.hold(left(-0.96, 0.0), 2).left[0], -1.0);
+    assert!(rig.hold(left(-0.93, 0.0), 2).left[0] > -1.0);
     // The right stick stays the right stick, and only goes sideways.
     let out = rig.hold(PadInput { right: [0.5, 1.0], ..Default::default() }, 2);
     near(out.right[0], 0.25);
@@ -137,6 +137,29 @@ fn deadzone_source_and_shape() {
     near(out[1], 1.0);
 }
 
+/// Points recorded from the official client: the controller's own value and
+/// what Steam's virtual pad made of it, for each curve.
+#[test]
+fn matches_what_steam_did() {
+    const LEFT: &str = r#""deadzone_inner_radius" "3173" "deadzone_outer_radius" "31215""#;
+    const RIGHT: &str = r#""deadzone_inner_radius" "2309" "deadzone_outer_radius" "30468""#;
+    let measured: [(&str, &str, &[(f32, f32)]); 6] = [
+        (r#""curve_exponent" "1""#, LEFT, &[(0.095, 0.154), (0.517, 0.774), (0.792, 0.959)]),
+        (r#""curve_exponent" "2""#, RIGHT, &[(0.277, 0.103), (0.553, 0.363), (0.789, 0.680)]),
+        (r#""curve_exponent" "3""#, LEFT, &[(0.245, 0.028), (0.493, 0.231), (0.739, 0.534), (0.909, 0.849)]),
+        (r#""curve_exponent" "4""#, LEFT, &[(0.319, 0.044), (0.629, 0.310), (0.866, 0.697)]),
+        (r#""curve_exponent" "5" "custom_curve_exponent" "100""#, RIGHT, &[(0.313, 0.132), (0.737, 0.599)]),
+        (r#""curve_exponent" "5" "custom_curve_exponent" "290""#, RIGHT, &[(0.257, 0.315), (0.608, 0.735)]),
+    ];
+    for (curve, radii, points) in measured {
+        let mut rig = Rig::new(&stick(&format!(r#"{curve} {radii} "deadzone_shape" "0" "deadzone_enable_type" "2""#)));
+        for &(raw, steam) in points {
+            let ours = rig.hold(left(raw, 0.0), 2).left[0];
+            assert!((ours - steam).abs() < 0.02, "{curve} at {raw}: Steam {steam}, Water {ours}");
+        }
+    }
+}
+
 #[test]
 fn curves_anti_deadzone_scale_and_inversion() {
     let raw = r#""deadzone_enable_type" "0""#;
@@ -145,7 +168,9 @@ fn curves_anti_deadzone_scale_and_inversion() {
     assert!(at_half(r#""curve_exponent" "1""#) > 0.5);
     assert!(at_half(r#""curve_exponent" "2""#) < 0.5);
     assert!(at_half(r#""curve_exponent" "4""#) < at_half(r#""curve_exponent" "3""#));
-    near(at_half(r#""curve_exponent" "5" "custom_curve_exponent" "300""#), 0.125);
+    // 200 on the custom slider is a straight line, 100 is Relaxed.
+    near(at_half(r#""curve_exponent" "5" "custom_curve_exponent" "200""#), 0.5);
+    near(at_half(r#""curve_exponent" "5" "custom_curve_exponent" "100""#), 1.0 / 3.0);
     near(at_half(r#""anti_deadzone" "6553""#), 0.6);
     near(at_half(r#""sensitivity_horiz_scale" "50" "invert_x" "1""#), -0.25);
     // Per axis a curve bends the direction, circular keeps it.
@@ -153,7 +178,7 @@ fn curves_anti_deadzone_scale_and_inversion() {
         let [x, y] = Rig::new(&stick(&format!(r#"{raw} "curve_exponent" "3" "acceleration_axis_style" "{style}""#))).hold(left(0.6, 0.3), 2).left;
         y / x
     };
-    near(angle("0"), 0.25);
+    near(angle("0"), 0.3966);
     near(angle("1"), 0.5);
 }
 
