@@ -6,7 +6,12 @@
 //! keyboard as input, and send the resulting triangles and textures back for
 //! the DLL to draw on top of the game's frames.
 
+mod controller;
+
+use crate::bigpicture::OverlayPad;
 use client::ingame::Conn;
+use controller::Controller;
+pub use controller::highlight_flag;
 use client::ingame::wire::{self, FromGame, Input, ToGame};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
 use std::sync::{Arc, Mutex};
@@ -40,6 +45,7 @@ pub struct Session {
     theme: Option<ui::Theme>,
     fps: Option<u32>,
     shot_buf: Option<(u32, u32, Vec<u8>)>,
+    controller: Controller,
 }
 
 impl Session {
@@ -77,6 +83,7 @@ impl Session {
             theme: Some(theme.clone()),
             fps: None,
             shot_buf: None,
+            controller: Controller::default(),
         }
     }
 
@@ -180,6 +187,49 @@ impl Session {
         }
     }
 
+    /// A controller's sticks and buttons changed while the overlay is open.
+    pub fn controller(&mut self, pad: OverlayPad) {
+        self.controller.set(pad, Instant::now());
+        self.wake_now();
+    }
+
+    /// Whether the back button was pressed since the last call.
+    pub fn back_pressed(&mut self) -> bool {
+        self.controller.take_back()
+    }
+
+    /// What the back button backs out of: a text box or menu first (dealt
+    /// with here, `None`), else the layer the highlight or pointer is on.
+    pub fn back(&mut self) -> Option<egui::LayerId> {
+        let focused = self.ctx.memory(|m| m.focused());
+        if self.ctx.text_edit_focused() {
+            if let Some(id) = focused {
+                self.ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            return None;
+        }
+        if egui::Popup::is_any_open(&self.ctx) {
+            self.escape();
+            return None;
+        }
+        match self.controller.pointer() {
+            Some(at) => self.ctx.layer_id_at(at),
+            None => focused.and_then(|id| self.ctx.read_response(id)).map(|item| item.layer_id),
+        }
+        .or_else(|| {
+            self.escape();
+            None
+        })
+    }
+
+    /// As if Esc was pressed.
+    pub fn escape(&mut self) {
+        for pressed in [true, false] {
+            self.events.push(Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::default() });
+        }
+        self.wake_now();
+    }
+
     fn input(&mut self, mods: u8, events: Vec<Input>) {
         let m = Modifiers {
             alt: mods & wire::MOD_ALT != 0,
@@ -196,7 +246,10 @@ impl Session {
         let pos = |x: f32, y: f32| Pos2::new(x / ppp, y / ppp);
         for e in events {
             match e {
-                Input::Move { x, y } => self.events.push(Event::PointerMoved(pos(x, y))),
+                Input::Move { x, y } => {
+                    self.controller.mouse_moved(pos(x, y));
+                    self.events.push(Event::PointerMoved(pos(x, y)));
+                }
                 Input::Button { button, down, x, y } => {
                     let button = match button {
                         0 => PointerButton::Primary,
@@ -253,13 +306,14 @@ impl Session {
 
     /// Run the overlay UI with the game's input and send the frame. `draw`
     /// is false when nothing should show (closed, nothing pinned).
-    pub fn run(&mut self, main: &egui::Context, draw: bool, ui: impl FnMut(&mut egui::Ui)) {
+    pub fn run(&mut self, main: &egui::Context, draw: bool, mut ui: impl FnMut(&mut egui::Ui)) {
         if !draw {
             if !self.sent_empty {
                 self.conn.send(&ToGame::Frame { pixels_per_point: self.pixels_per_point, cursor: wire::cursor::ARROW, set: vec![], free: vec![], meshes: vec![] });
                 self.sent_empty = true;
             }
             self.events.clear();
+            self.controller = Controller::default();
             return;
         }
         if self.sent_empty {
@@ -270,10 +324,25 @@ impl Session {
             return;
         }
         *self.wake_at.lock().unwrap() = None;
-        self.last_run = Some(Instant::now());
+        let now = Instant::now();
+        let since = self.last_run.map_or(0.0, |t| (now - t).as_secs_f32());
+        self.last_run = Some(now);
         let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
         // Sized for the game's resolution, like it was a 1080p screen.
         let native = self.native();
+        let highlighted = self.ctx.memory(|m| m.focused()).and_then(|id| self.ctx.read_response(id)).map(|item| item.rect);
+        let was_highlighting = self.controller.highlighting;
+        if self.controller.step(now, since, Vec2::new(w, h) / native, highlighted, &mut self.events) {
+            self.wake_now();
+        }
+        // The pointer took over: nothing stays highlighted.
+        if was_highlighting && !self.controller.highlighting {
+            self.ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h) / native)),
             time: Some(self.started.elapsed().as_secs_f64()),
@@ -287,7 +356,18 @@ impl Session {
         vp.native_pixels_per_point = Some(native);
         vp.focused = Some(true);
         vp.monitor_size = Some(Vec2::new(w, h) / native);
-        let mut out = self.ctx.run_ui(raw, ui);
+        let accent = self.theme.as_ref().map_or(egui::Color32::WHITE, |t| t.accent);
+        let before = self.ctx.memory(|m| m.focused());
+        let mut next = Vec::new();
+        let mut out = self.ctx.run_ui(raw, |root| {
+            ui(&mut *root);
+            next = self.controller.show_highlight(root.ctx(), accent);
+        });
+        // The highlight moves at the end of a frame: draw it in the next one.
+        if self.controller.highlighting && (!next.is_empty() || self.ctx.memory(|m| m.focused()) != before) {
+            self.wake_now();
+        }
+        self.events.extend(next);
         self.pixels_per_point = out.pixels_per_point;
         for c in &out.platform_output.commands {
             match c {

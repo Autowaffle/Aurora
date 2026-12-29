@@ -72,6 +72,51 @@ pub enum PadEvent {
     ConfirmDown(bool),
     /// How many controllers are connected now.
     Connected(usize),
+    /// Guide was let go without anything else touched while it was held:
+    /// Steam's shortcut for its overlay.
+    GuideAlone,
+    /// What a controller is doing while the in-game overlay is open.
+    Overlay(OverlayPad),
+}
+
+/// The controls that drive the in-game overlay: a pointer on the left stick,
+/// scrolling on the right, and the confirm and back buttons.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct OverlayPad {
+    pub pointer: [f32; 2],
+    pub scroll: f32,
+    pub dpad: Option<Dir>,
+    pub confirm: bool,
+    pub back: bool,
+}
+
+/// The D-pad repeat set in Big Picture's controller settings.
+pub fn dpad_repeat() -> (Duration, Duration) {
+    repeat_times(REPEAT_LEVEL.load(Ordering::Relaxed))
+}
+
+/// Set while the in-game overlay is open. Sticks move all the time in a game,
+/// so their positions are only passed on then.
+static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn overlay_open(open: bool) {
+    OVERLAY_OPEN.store(open, Ordering::Relaxed);
+}
+
+fn overlay_pad(pads: &[client::LauncherPadSample]) -> OverlayPad {
+    let swap = SWAP_AB.load(Ordering::Relaxed);
+    let (confirm, back) = if swap { (BTN_B, BTN_A) } else { (BTN_A, BTN_B) };
+    let furthest = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+    pads.iter().fold(OverlayPad::default(), |mut all, pad| {
+        // +Y is up on a stick and down on a screen.
+        all.pointer = [furthest(all.pointer[0], pad.lx), furthest(all.pointer[1], -pad.ly)];
+        all.scroll = furthest(all.scroll, pad.ry);
+        let dirs = [(BTN_DPAD_UP, Dir::Up), (BTN_DPAD_DOWN, Dir::Down), (BTN_DPAD_LEFT, Dir::Left), (BTN_DPAD_RIGHT, Dir::Right)];
+        all.dpad = all.dpad.or_else(|| dirs.into_iter().find(|(bit, _)| pad.buttons & bit != 0 && pad.buttons & BTN_GUIDE == 0).map(|(_, dir)| dir));
+        all.confirm |= pad.buttons & confirm != 0 && pad.buttons & BTN_GUIDE == 0;
+        all.back |= pad.buttons & back != 0 && pad.buttons & BTN_GUIDE == 0;
+        all
+    })
 }
 
 // XInput / client::pads button bits.
@@ -184,6 +229,8 @@ struct HeldDirections {
     /// Guide button held: Guide + A emits QuickAccess, Guide + X emits ToggleOsk.
     guide_down: bool,
     guide_chorded: bool,
+    /// While Guide is held: nothing else has been touched.
+    guide_alone: Option<bool>,
 }
 
 const SCROLL_REPEAT: Duration = Duration::from_millis(65);
@@ -191,7 +238,19 @@ const TRIGGER_PRESS_THRESHOLD: f32 = 0.45;
 const TRIGGER_RELEASE_THRESHOLD: f32 = 0.20;
 
 impl HeldDirections {
-    fn update_sample(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>) {
+    /// Returns true when Guide was just let go on its own.
+    fn update_sample(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>) -> bool {
+        let guide = sample.buttons & BTN_GUIDE != 0;
+        let tapped = !guide && self.guide_alone.take() == Some(true);
+        if guide {
+            let (moved, _) = stick_edges(STICK_LEVEL.load(Ordering::Relaxed));
+            let other = sample.buttons & !BTN_GUIDE != 0
+                || sample.misc
+                || sample.lt.max(sample.rt) > TRIGGER_PRESS_THRESHOLD
+                || [sample.lx, sample.ly, sample.rx, sample.ry].iter().any(|axis| axis.abs() > moved);
+            self.guide_alone = Some(self.guide_alone.unwrap_or(true) && !other);
+        }
+
         // Button edges (Guide processed first so Guide+A / Guide+X chording works in one frame).
         let changed = self.prev_buttons ^ sample.buttons;
         if changed != 0 {
@@ -245,6 +304,7 @@ impl HeldDirections {
         if self.rt_down && !was_rt {
             out.push(Press::Rt);
         }
+        tapped
     }
 
     fn update_button(&mut self, bit: u16, pressed: bool) -> Option<Press> {
@@ -343,6 +403,7 @@ fn read_pads(frames: mpsc::Receiver<LauncherPadFrame>, tx: mpsc::Sender<PadEvent
     let mut connected: Option<usize> = None;
     let mut last_touchpads = [client::TouchpadFinger::default(); 2];
     let mut last_confirm_down = false;
+    let mut last_overlay = OverlayPad::default();
     let mut presses = Vec::new();
     loop {
         let wait = next_poll_timeout(&held, Instant::now());
@@ -359,9 +420,20 @@ fn read_pads(frames: mpsc::Receiver<LauncherPadFrame>, tx: mpsc::Sender<PadEvent
                     // Drop disconnected pads.
                     held.retain(|id, _| frame.pads.iter().any(|p| p.id == *id));
                     presses.clear();
+                    let mut tapped = false;
                     for sample in &frame.pads {
                         let state = held.entry(sample.id).or_default();
-                        state.update_sample(sample, &mut presses);
+                        tapped |= state.update_sample(sample, &mut presses);
+                    }
+                    if tapped && !send(PadEvent::GuideAlone) {
+                        return;
+                    }
+                    let overlay = if OVERLAY_OPEN.load(Ordering::Relaxed) { overlay_pad(&frame.pads) } else { OverlayPad::default() };
+                    if overlay != last_overlay {
+                        last_overlay = overlay;
+                        if !send(PadEvent::Overlay(overlay)) {
+                            return;
+                        }
                     }
                     for p in presses.drain(..) {
                         if !send(PadEvent::Press(p)) {
@@ -528,6 +600,25 @@ mod tests {
         let map = key_map(true);
         for key in [Key::Space, Key::Q, Key::E, Key::X, Key::Y, Key::M, Key::W, Key::A, Key::S, Key::D] {
             assert!(!map.iter().any(|(k, _)| *k == key), "{key:?} must type, not act");
+        }
+    }
+
+    #[test]
+    fn guide_counts_as_alone_only_with_nothing_else_touched() {
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+        let pad = |buttons, rx| client::LauncherPadSample { id: 1, buttons, rx, ..Default::default() };
+
+        assert!(!held.update_sample(&pad(BTN_GUIDE, 0.0), &mut out));
+        assert!(held.update_sample(&pad(0, 0.0), &mut out));
+        assert!(!held.update_sample(&pad(0, 0.0), &mut out));
+
+        // A button or a stick while it was held makes it a chord, whatever is let go first.
+        for (buttons, rx) in [(BTN_GUIDE | BTN_B, 0.0), (BTN_GUIDE, 1.0)] {
+            held.update_sample(&pad(BTN_GUIDE, 0.0), &mut out);
+            held.update_sample(&pad(buttons, rx), &mut out);
+            held.update_sample(&pad(BTN_GUIDE, 0.0), &mut out);
+            assert!(!held.update_sample(&pad(0, 0.0), &mut out));
         }
     }
 
