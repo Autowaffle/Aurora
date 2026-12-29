@@ -51,8 +51,10 @@ const GLIDE_TIME: [f32; 3] = [1.0, 0.4, 0.15];
 const ADAPTIVE_RANGE: f32 = 0.6;
 /// The screen's shape, which mouse region needs to draw a circle.
 const SCREEN_ASPECT: f32 = 16.0 / 9.0;
-/// A mouse region's radius at size 100, as a share of the screen's height.
+/// A mouse region's radius at size 100, as a share of the screen's height. An
+/// estimate until measured. The size is Steam's default.
 const REGION_RADIUS: f32 = 0.5;
+const REGION_SIZE: f32 = 80.0;
 /// The longest a camera command may take, whatever a layout says.
 const LONGEST_TURN: Duration = Duration::from_secs(5);
 /// How much trigger dampening takes off where the layout names no amount, in percent.
@@ -810,7 +812,7 @@ struct Region {
 impl Region {
     fn from_settings(settings: &Settings) -> Self {
         let percent = |key, default: f32| settings.number(key).unwrap_or(default).clamp(0.0, 1000.0) / 100.0;
-        let radius = REGION_RADIUS * percent("scale", 100.0);
+        let radius = REGION_RADIUS * percent("scale", REGION_SIZE);
         let sign = |key| if settings.flag(key) { -1.0 } else { 1.0 };
         let mut response = Response::from_settings(settings);
         // The sizes belong to the region; the response only flips.
@@ -1395,9 +1397,23 @@ impl Pull {
 // ------------------------------------------------------------------ flick stick
 
 /// Flick stick where the layout names nothing else: mouse pixels for a full
-/// turn, how far out the stick starts a flick, and how long the flick takes.
-/// Estimates until measured.
-const FLICK_DOTS: f32 = 6000.0;
+/// turn, the front angle of "forward only" and the release dampening speed, as
+/// Steam's screen shows them.
+const FLICK_DOTS: f32 = 6545.0;
+const FRONT_ANGLE: f32 = 7.0;
+const DAMPENING_SPEED: f32 = 2.5;
+/// How long the speed of a stick coming back is measured over, so that a
+/// jittering one isn't taken for a release, in seconds. An estimate.
+const DAMPENING_WINDOW: f32 = 0.02;
+/// Saved units in what Steam's screen shows as 1x of sweep sensitivity, a
+/// degree of the front angle, a tightness of 100% and a stick travel a second
+/// of the release dampening speed. Read off the sliders pushed to their ends.
+const SWEEP_UNITS: f32 = 8.0;
+const FRONT_ANGLE_UNITS: f32 = 4.0;
+const TIGHTNESS_FULL: f32 = 80.0;
+const DAMPENING_UNITS: f32 = 8.0;
+/// How far out the stick starts a flick and how long the flick takes, where
+/// the layout names neither. Estimates until measured.
 const FLICK_START: f32 = 0.9;
 const FLICK_TIME: f32 = 0.1;
 /// The flick at the lowest "tightness"; at the highest it is instant. Halfway
@@ -1408,10 +1424,6 @@ const FLICK_TIME_SMOOTHEST: f32 = 0.2;
 const FLICK_SLOWEST: f32 = 0.5;
 /// How long sweeping is smoothed over at the lowest "sweep tightness", in seconds.
 const SWEEP_SMOOTHING: f32 = 0.1;
-/// Saved units in a degree of the front angle, and in a stick travel a second
-/// of the release dampening speed. Estimates: Steam's screen shows both scaled.
-const FRONT_ANGLE_UNITS: f32 = 10.0;
-const DAMPENING_UNITS: f32 = 10.0;
 
 /// A flick stick's settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1439,15 +1451,15 @@ struct FlickStick {
 
 impl FlickStick {
     fn from_settings(settings: &Settings) -> Self {
-        let sweep = settings.number("flickstick_sweep_sensitivity").unwrap_or(100.0).clamp(0.0, 1000.0) / 100.0;
+        let sweep = settings.number("flickstick_sweep_sensitivity").unwrap_or(SWEEP_UNITS).clamp(0.0, 10.0 * SWEEP_UNITS) / SWEEP_UNITS;
         let sign = if settings.flag("invert_x") { -1.0 } else { 1.0 };
         let snap_mode = settings.number("flickstick_snap_mode").map_or(0, |v| v as i32);
         // Only "forward only" has a front angle. The angle is the whole wedge.
         let forward = match snap_mode {
-            5 => settings.number("flickstick_forward_deadzone_angle").unwrap_or(0.0) / FRONT_ANGLE_UNITS / 2.0,
+            5 => settings.number("flickstick_forward_deadzone_angle").map_or(FRONT_ANGLE, |v| v / FRONT_ANGLE_UNITS) / 2.0,
             _ => 0.0,
         };
-        let tightness = |key| settings.number(key).map(|v| 1.0 - (v / 100.0).clamp(0.0, 1.0));
+        let tightness = |key| settings.number(key).map(|v| 1.0 - (v / TIGHTNESS_FULL).clamp(0.0, 1.0));
         Self {
             full_rate: settings.number("deadzone_outer_radius").map(|v| (v / FULL_SCALE).clamp(0.0, 1.0)),
             time: tightness("flickstick_snap_tightness").map_or(FLICK_TIME, |loose| loose * FLICK_TIME_SMOOTHEST),
@@ -1460,7 +1472,8 @@ impl FlickStick {
             },
             forward,
             smoothing: tightness("flickstick_sweep_tightness").map_or(0.0, |loose| loose * SWEEP_SMOOTHING),
-            dampening: settings.number("flickstick_depression_speed").map(|v| v / DAMPENING_UNITS).filter(|v| *v > 0.0),
+            dampening: Some(settings.number("flickstick_depression_speed").map_or(DAMPENING_SPEED, |v| v / DAMPENING_UNITS))
+                .filter(|v| *v > 0.0),
             pixels_per_degree: sign * settings.number("flickstick_rotation_sensitivity").unwrap_or(FLICK_DOTS) / 360.0,
             sweep,
             start: settings.number("deadzone_inner_radius").map_or(FLICK_START, |v| (v / FULL_SCALE).clamp(0.05, 1.0)),
@@ -1488,7 +1501,7 @@ struct Flick {
     speed: f32,
     /// Sweeping still being smoothed out, in degrees.
     sweeping: f32,
-    /// How far out the stick was.
+    /// How far out the stick has lately been.
     radius: f32,
 }
 
@@ -1499,9 +1512,13 @@ impl Flick {
         let radius = x.hypot(y);
         let out = radius >= if self.angle.is_some() { stick.start - 0.02 } else { stick.start };
         let angle = wrap(x.atan2(y).to_degrees() - stick.rotation);
+        let lately = match self.angle {
+            Some(_) => self.radius + (radius - self.radius) * (1.0 - (-seconds / DAMPENING_WINDOW).exp()),
+            None => radius,
+        };
         match (out, self.angle) {
             (true, Some(last)) => {
-                let inward = if seconds > 0.0 { (self.radius - radius) / seconds } else { 0.0 };
+                let inward = if seconds > 0.0 { (self.radius - lately) / seconds } else { 0.0 };
                 let kept = stick.dampening.map_or(1.0, |full| 1.0 - (inward / full).clamp(0.0, 1.0));
                 self.sweeping += wrap(angle - last) * stick.sweep * kept;
             }
@@ -1512,7 +1529,7 @@ impl Flick {
             _ => {}
         }
         self.angle = out.then_some(angle);
-        self.radius = radius;
+        self.radius = lately;
         self.rested |= !out;
         let rate = stick.full_rate.filter(|full| *full > stick.start).map_or(1.0, |full| {
             FLICK_SLOWEST + (1.0 - FLICK_SLOWEST) * ((radius - stick.start) / (full - stick.start)).clamp(0.0, 1.0)
