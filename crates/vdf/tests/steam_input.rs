@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 use vdf::controller::{Control, LayoutDocument, Output};
-use vdf::steam_input::{Engine, Layout, PadInput, PadOutput, Preferences, Touch};
+use vdf::steam_input::{Engine, Layout, PadInput, PadOutput, Preferences, System, Touch};
 
 const PREFERENCES: Preferences = Preferences { left_deadzone: 0.15, right_deadzone: 0.15, trigger_threshold: 0.10 };
 const A: u16 = 0x1000;
@@ -345,11 +345,11 @@ fn names_what_it_cannot_do() {
     let text = r#""controller_mappings" {
         "group" { "id" "0" "mode" "radial_menu" }
         "group" { "id" "1" "mode" "flickstick" }
-        "group" { "id" "2" "mode" "switches" "inputs" { "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action SCREENSHOT" } } } } } }
+        "group" { "id" "2" "mode" "switches" "inputs" { "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action toggle_magnifier" } } } } } }
         "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "left_trackpad active" "1" "right_joystick inactive" "2" "switch active" } } }"#;
     let layout = Layout::compile(&LayoutDocument::parse(text).unwrap());
     // The inactive flick stick isn't missed.
-    assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action SCREENSHOT\"", "mode \"radial_menu\" on the left trackpad"]);
+    assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action toggle_magnifier\"", "mode \"radial_menu\" on the left trackpad"]);
 }
 
 /// A right trigger whose soft pull is X and whose full pull is Y.
@@ -491,4 +491,12 @@ fn flick_stick_turns_to_where_it_points_and_then_with_it() {
     assert_eq!(moved(rig.collect(stick(0.0, 0.0), 200)), 0.0);
     // Flicked to the left, the other way.
     assert!((moved(rig.collect(stick(-1.0, 0.0), 300)) + 900.0).abs() < 1.0);
+}
+
+#[test]
+fn system_commands_are_asked_for_once() {
+    let text = buttons(r#""button_a" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action SCREENSHOT, , " } } } }"#);
+    let mut rig = Rig::new(&text);
+    let out = rig.collect(PadInput { buttons: A, ..Default::default() }, 500);
+    assert_eq!(out.iter().flat_map(|o| &o.commands).copied().collect::<Vec<_>>(), [System::Screenshot]);
 }

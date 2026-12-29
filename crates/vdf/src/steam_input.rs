@@ -75,6 +75,16 @@ pub struct PadOutput {
     pub wheel: i32,
     /// Mouse movement in this step, in pixels, +Y down.
     pub motion: [f32; 2],
+    /// Things for Water itself to do, each asked for once in the step it was pressed.
+    pub commands: Vec<System>,
+}
+
+/// What Steam's system commands ask of the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum System {
+    Screenshot,
+    Keyboard,
+    QuitGame,
 }
 
 /// The controller's own calibration, which layouts refer to as "controller preference".
@@ -512,6 +522,7 @@ enum Action {
     Key(u16),
     Mouse(u8),
     Wheel(i8),
+    System(System),
     ModeShift(Source, usize),
     HoldLayer(usize),
     AddLayer(usize),
@@ -671,6 +682,9 @@ impl References<'_> {
                     .filter(|&i| self.layers.get(i) == Some(&layer)).ok_or_else(unsupported);
                 match first.as_str() {
                     "empty_binding" | "empty_sub_command" => Ok(Action::Nothing),
+                    "screenshot" => Ok(Action::System(System::Screenshot)),
+                    "show_keyboard" => Ok(Action::System(System::Keyboard)),
+                    "quit_application" => Ok(Action::System(System::QuitGame)),
                     "change_preset" if number == CHANGE_PRESET_NEXT => Ok(Action::NextSet),
                     "change_preset" if number == CHANGE_PRESET_PREVIOUS => Ok(Action::PreviousSet),
                     "change_preset" => target(false).map(Action::ChangeSet),
@@ -1522,6 +1536,9 @@ impl Engine {
                 Action::Mouse(button) => { out.mouse_buttons.insert(*button); }
                 Action::Wheel(notches) => out.wheel += if fired { i32::from(*notches) } else { 0 },
                 Action::ModeShift(source, group) => shifts.push((*source, *group)),
+                Action::System(command) => {
+                    if fired { out.commands.push(*command) }
+                }
                 Action::HoldLayer(layer) => {
                     if !held_layers.contains(layer) { held_layers.push(*layer) }
                 }
