@@ -1013,6 +1013,7 @@ impl Layout {
             "joystick_camera" | "mouse_joystick" => source.is_stick() || source == Source::Gyro,
             "joystick_mouse" => source.is_stick() || source == Source::Dpad,
             "scrollwheel" | "flickstick" => source.is_stick() || source.is_pad(),
+            "2dscroll" => source.is_pad(),
             "radial_menu" | "touch_menu" | "hotbar" => source.is_stick() || source.is_pad() || source == Source::Dpad,
             "absolute_mouse" | "relative_mouse" => source.is_stick() || source.is_pad() || source == Source::Gyro,
             "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
@@ -1486,6 +1487,8 @@ const NOTCH_GAP: Duration = Duration::from_millis(10);
 struct Wheel {
     angle: Option<f32>,
     travelled: f32,
+    /// Swipe: where the current stretch started.
+    from: Option<[f32; 2]>,
     /// The list item last reached.
     item: Option<usize>,
     waiting: VecDeque<Input>,
@@ -1538,11 +1541,16 @@ impl Wheel {
                 }
             }
         }
-        // A wheel spun faster than games can follow doesn't run on afterwards.
+        self.tap(view, now);
+    }
+
+    /// Press what is waiting, one after the other.
+    fn tap(&mut self, view: &SourceView, now: Duration) {
+        self.waiting.retain(|input| view.inputs.iter().any(|(i, _)| i == input));
+        // Spinning faster than games can follow doesn't run on afterwards.
         while self.waiting.len() > 6 {
             self.waiting.pop_front();
         }
-        self.waiting.retain(|input| bound(*input));
         if now >= self.until {
             if self.on.take().is_some() {
                 self.until = now + NOTCH_GAP;
@@ -1550,6 +1558,41 @@ impl Wheel {
                 (self.on, self.until) = (Some(next), now + NOTCH);
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------ directional swipe
+
+/// How far a finger travels for one swipe at 100% sensitivity, as a share of
+/// half the pad. An estimate until measured.
+const SWIPE: f32 = 0.4;
+
+impl Wheel {
+    /// A finger swiped over a trackpad: every stretch of the way taps the
+    /// direction it went.
+    fn swipe(&mut self, source: Source, view: &SourceView, pad: &PadInput, now: Duration) {
+        let settings = &view.settings;
+        if pad.touch_on(source).is_some_and(|t| t.down) {
+            let at = pad.vector(source);
+            if let Some(from) = self.from {
+                let stretch = SWIPE * 100.0 / settings.number("sensitivity").unwrap_or(100.0).clamp(10.0, 1000.0);
+                let [x, y] = [at[0] - from[0], at[1] - from[1]];
+                if x.abs().max(y.abs()) >= stretch {
+                    self.waiting.push_back(match (x.abs() > y.abs(), x > 0.0, y > 0.0) {
+                        (true, true, _) => Input::East,
+                        (true, false, _) => Input::West,
+                        (false, _, true) => Input::North,
+                        (false, _, false) => Input::South,
+                    });
+                    self.from = Some(at);
+                }
+            } else {
+                self.from = Some(at);
+            }
+        } else {
+            self.from = None;
+        }
+        self.tap(view, now);
     }
 }
 
@@ -1999,9 +2042,14 @@ impl Engine {
             }
             slot.down = down;
         }
-        self.wheels.retain(|source, _| self.view.get(source).is_some_and(|view| view.mode == "scrollwheel"));
-        for (&source, view) in self.view.iter().filter(|(_, view)| view.mode == "scrollwheel") {
-            self.wheels.entry(source).or_default().step(source, view, pad, now);
+        self.wheels.retain(|source, _| self.view.get(source).is_some_and(|view| view.taps()));
+        for (&source, view) in self.view.iter().filter(|(_, view)| view.taps()) {
+            let wheel = self.wheels.entry(source).or_default();
+            if view.mode == "scrollwheel" {
+                wheel.step(source, view, pad, now);
+            } else {
+                wheel.swipe(source, view, pad, now);
+            }
         }
         self.menus.retain(|source, _| self.view.get(source).is_some_and(|view| menu_kind(&view.mode).is_some()));
         for (&source, view) in self.view.iter().filter(|(_, view)| menu_kind(&view.mode).is_some()) {
@@ -2018,7 +2066,7 @@ impl Engine {
             for &(input, binding) in view.inputs.iter().filter(|(input, _)| analog_inputs(source, *input)) {
                 let slot = self.slots.entry((source, input)).or_default();
                 slot.down = match source.trigger_side() {
-                    _ if view.mode == "scrollwheel" && input != Input::Edge => {
+                    _ if view.taps() && input != Input::Edge => {
                         self.wheels.get(&source).is_some_and(|wheel| wheel.on == Some(input))
                     }
                     _ if matches!(input, Input::Entry(_)) => {
@@ -2151,6 +2199,11 @@ fn is_past([x, y]: [f32; 2], direction: Input, limit: f32) -> bool {
 }
 
 impl SourceView {
+    /// Whether the mode turns movement into single presses.
+    fn taps(&self) -> bool {
+        matches!(self.mode.as_str(), "scrollwheel" | "2dscroll")
+    }
+
     fn pressed(&self, pad: &PadInput, source: Source, input: Input, was_down: bool, now: Duration) -> bool {
         // Don't flicker on the threshold.
         let slack = if was_down { 0.02 } else { 0.0 };

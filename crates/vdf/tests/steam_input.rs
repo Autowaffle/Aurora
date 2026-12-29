@@ -596,3 +596,19 @@ fn guide_button_chords_take_over_while_held() {
     assert_eq!(rig.press(0, 100).menu.expect("the keyboard").kind, MenuKind::Keyboard);
     assert_eq!(rig.press(0x2000, 100).menu, None);
 }
+
+#[test]
+fn directional_swipes_on_a_trackpad() {
+    let input = |name, button| format!(r#""{name}" {{ "activators" {{ "Full_Press" {{ "bindings" {{ "binding" "xinput_button {button}" }} }} }} }}"#);
+    let mut rig = Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "2dscroll" "inputs" {{ {} {} }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "right_trackpad active" }} }} }}"#,
+        input("dpad_east", "B"), input("dpad_north", "Y")));
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    let finger = |x, y| PadInput { touch: [Touch::default(), Touch { down: true, click: false, x, y }], two_trackpads: true, ..Default::default() };
+    let mut out = Vec::new();
+    for step in 0..=20 {
+        out.extend(rig.collect(finger(0.2 + 0.03 * step as f32, 0.5), 4));
+    }
+    out.extend(rig.collect(finger(0.8, 0.5), 200));
+    assert_eq!((presses(&out, B), presses(&out, Y)), (2, 0));
+}
