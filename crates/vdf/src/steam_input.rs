@@ -28,6 +28,22 @@ const GYRO_MOUSE_SPEED: f32 = 300.0;
 const GYRO_STICK_FULL: f32 = 5.0;
 /// Pixels for a swipe across a whole trackpad at 100% sensitivity.
 const PAD_MOUSE_SPEED: f32 = 1200.0;
+// Trackpad and dampening behaviour. All estimates until measured.
+/// Finger speed, in pad widths a second, that holds a camera stick all the way over.
+const PAD_CAMERA_FULL: f32 = 1.5;
+/// Finger speed is averaged over about this long, in seconds.
+const PAD_SPEED_SMOOTHING: f32 = 0.02;
+/// A lift this fast is a swipe, held for these times at swipe duration low, medium and high.
+const SWIPE_SPEED: f32 = 2.0;
+const SWIPE_HOLD: [Duration; 3] = [Duration::from_millis(50), Duration::from_millis(100), Duration::from_millis(200)];
+/// How long a smoothed stick takes to spring back, in seconds.
+const SPRING_TIME: f32 = 0.1;
+/// How long a trackball takes to slow by about two thirds at low, medium and high friction.
+const GLIDE_TIME: [f32; 3] = [1.0, 0.4, 0.15];
+/// Adaptive centering's range where the layout names none, as a share of the pad's radius.
+const ADAPTIVE_RANGE: f32 = 0.6;
+/// How much trigger dampening takes off where the layout names no amount, in percent.
+const DAMPENING_AMOUNT: f32 = 50.0;
 /// The guide button among [`PadInput::buttons`].
 const GUIDE: u16 = 0x0400;
 const CHANGE_PRESET_PREVIOUS: usize = 32765;
@@ -157,6 +173,8 @@ pub struct Response {
     scale: [f32; 2],
     axes: [bool; 2],
     rotation: f32,
+    /// The least an axis that moves at all sends, to get over a game's own deadzone.
+    minimum: [f32; 2],
 }
 
 /// How far each of Steam's response curves bends (see [`curve`]): Linear,
@@ -223,7 +241,8 @@ impl Response {
             anti_deadzone_buffer: radius("anti_deadzone_buffer", 0.0),
             scale: [scale("sensitivity_horiz_scale", "invert_x"), scale("sensitivity_vert_scale", "invert_y")],
             axes,
-            rotation: settings.number("rotation").unwrap_or(0.0).to_radians(),
+            rotation: rotation(settings).to_radians(),
+            minimum: [radius("mousejoystick_deadzone_x", 0.0), radius("mousejoystick_deadzone_y", 0.0)],
         }
     }
 
@@ -263,7 +282,10 @@ impl Response {
             let lifted = self.anti_deadzone + distance.min(1.0) * (1.0 - self.anti_deadzone);
             v = v.map(|a| a / distance * lifted);
         }
-        std::array::from_fn(|i| if self.axes[i] { (v[i] * self.scale[i]).clamp(-1.0, 1.0) } else { 0.0 })
+        std::array::from_fn(|i| {
+            let out = if self.axes[i] { (v[i] * self.scale[i]).clamp(-1.0, 1.0) } else { 0.0 };
+            if out.abs() > 0.001 { (self.minimum[i] + out.abs() * (1.0 - self.minimum[i])).copysign(out) } else { out }
+        })
     }
 
     pub fn trigger(&self, value: f32, preference: f32) -> f32 {
@@ -634,6 +656,8 @@ enum Analog {
     GyroMouse([f32; 2]),
     GyroStick([f32; 2], usize),
     Flick(FlickStick),
+    /// A trackpad that steers a stick by how fast the finger moves.
+    PadStick(Response, usize),
 }
 
 /// A layout ready to run.
@@ -1026,7 +1050,7 @@ impl Layout {
             "" | "none" | "disabled" | "four_buttons" | "dpad" | "switches" | "single_button" | "buttons" => true,
             "trigger" => source.trigger_side().is_some(),
             "joystick_move" => source.is_stick() || source.is_pad() || source == Source::Dpad,
-            "joystick_camera" | "mouse_joystick" => source.is_stick() || source == Source::Gyro,
+            "joystick_camera" | "mouse_joystick" => source.is_stick() || source.is_pad() || source == Source::Gyro,
             "joystick_mouse" => source.is_stick() || source == Source::Dpad,
             "scrollwheel" | "flickstick" => source.is_stick() || source.is_pad(),
             "2dscroll" => source.is_pad(),
@@ -1035,11 +1059,7 @@ impl Layout {
             "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
             _ => false,
         };
-        if !known {
-            return Some(format!("mode \"{mode}\" on {}", source.label()));
-        }
-        // Which angle each of Steam's numbers stands for isn't known yet.
-        (mode == "flickstick" && group.settings.flag("flickstick_snap_mode")).then(|| "flick stick snap angle".into())
+        (!known).then(|| format!("mode \"{mode}\" on {}", source.label()))
     }
 
     fn analog(&self, source: Source, group: usize, settings: &Settings) -> Analog {
@@ -1073,14 +1093,18 @@ impl Layout {
                 Analog::GyroStick(speed, if output == Some(0) { 0 } else { 1 })
             }
             "joystick_move" | "joystick_camera" | "mouse_joystick" if source.is_stick() || source.is_pad() || source == Source::Dpad => {
-                if source.is_pad() && mode != "joystick_move" {
-                    return Analog::None;
-                }
                 let default = if mode == "joystick_move" { own_side } else { 1 };
+                let mut response = response();
+                // The camera modes have a sensitivity of their own on top.
+                if mode != "joystick_move" {
+                    response.scale = response.scale.map(|v| v * sensitivity);
+                }
+                let side = output.map_or(default, |side| usize::from(side == 1));
                 match output {
-                    Some(2 | 3) => Analog::StickMouse(response(), sensitivity),
-                    Some(side) => Analog::Stick(response(), usize::from(side == 1)),
-                    None => Analog::Stick(response(), default),
+                    Some(2 | 3) if source.is_pad() => Analog::PadMouse(speed),
+                    Some(2 | 3) => Analog::StickMouse(response, sensitivity),
+                    _ if source.is_pad() && mode != "joystick_move" => Analog::PadStick(response, side),
+                    _ => Analog::Stick(response, side),
                 }
             }
             "joystick_mouse" | "absolute_mouse" | "relative_mouse" if source.is_stick() || source == Source::Dpad => {
@@ -1833,6 +1857,132 @@ impl BindingState {
     }
 }
 
+// ------------------------------------------------------------------ movement
+
+/// What a source's movement remembers from step to step.
+#[derive(Debug, Clone, Copy, Default)]
+struct Motion {
+    /// Where the finger was.
+    last: Option<[f32; 2]>,
+    /// How fast it moves, in pad widths a second, right and down.
+    velocity: [f32; 2],
+    /// Adaptive centering: where this touch counts as the middle.
+    origin: Option<[f32; 2]>,
+    swipe: Option<(Duration, [f32; 2])>,
+    spring: [f32; 2],
+    /// Mouse movement not yet past the movement threshold.
+    held: [f32; 2],
+}
+
+impl Motion {
+    /// How far the finger moved this step, or nothing when it is up.
+    fn follow(&mut self, touch: Option<Touch>, seconds: f32) -> Option<[f32; 2]> {
+        let Some(touch) = touch else {
+            self.last = None;
+            return None;
+        };
+        let here = [touch.x, touch.y];
+        let step = match self.last.replace(here) {
+            Some(last) => [here[0] - last[0], here[1] - last[1]],
+            None => {
+                self.velocity = [0.0; 2];
+                [0.0; 2]
+            }
+        };
+        if seconds > 0.0 {
+            let share = 1.0 - (-seconds / PAD_SPEED_SMOOTHING).exp();
+            (0..2).for_each(|i| self.velocity[i] += (step[i] / seconds - self.velocity[i]) * share);
+        }
+        Some(step)
+    }
+
+    /// A trackball left to roll after the finger lifts.
+    fn glide(&mut self, settings: &Settings, seconds: f32) -> [f32; 2] {
+        // Steam's friction: off, low, medium, high, none.
+        let slowing = match settings.number("friction").map(|v| v as i32) {
+            Some(0) => f32::INFINITY,
+            Some(4) => 0.0,
+            Some(n @ 1..=3) => 1.0 / GLIDE_TIME[(n - 1) as usize],
+            _ => 1.0 / GLIDE_TIME[1],
+        };
+        // "Off" stops with the finger.
+        if slowing.is_infinite() {
+            self.velocity = [0.0; 2];
+        }
+        let step = self.velocity.map(|v| v * seconds);
+        let kept = (-seconds * slowing).exp();
+        self.velocity = self.velocity.map(|v| if v.abs() * kept < 0.01 { 0.0 } else { v * kept });
+        step
+    }
+
+    /// The stick a camera swipe makes: as far over as the finger is fast.
+    fn camera(&mut self, settings: &Settings, touch: Option<Touch>, seconds: f32, now: Duration) -> [f32; 2] {
+        let lifted = touch.is_none() && self.last.is_some();
+        let mut v = [0.0; 2];
+        if self.follow(touch, seconds).is_some() {
+            v = [self.velocity[0] / PAD_CAMERA_FULL, -self.velocity[1] / PAD_CAMERA_FULL];
+            self.swipe = None;
+        } else if lifted {
+            let speed = self.velocity[0].hypot(self.velocity[1]);
+            let hold = settings.number("swipe_duration").and_then(|n| SWIPE_HOLD.get((n as usize).wrapping_sub(1)));
+            self.swipe = hold.filter(|_| speed >= SWIPE_SPEED)
+                .map(|hold| (now + *hold, [self.velocity[0] / speed, -self.velocity[1] / speed]));
+        }
+        if let Some((until, way)) = self.swipe {
+            if now < until { v = way } else { self.swipe = None }
+        }
+        let length = v[0].hypot(v[1]).max(1.0);
+        v = v.map(|a| a / length);
+        // "Smooth joystick": it eases back to the middle instead of jumping.
+        if touch.is_none() && self.swipe.is_none() && settings.flag("joystick_smoothing") {
+            let kept = (-seconds / SPRING_TIME).exp();
+            v = self.spring.map(|a| if a.abs() * kept < 0.01 { 0.0 } else { a * kept });
+        }
+        self.spring = v;
+        v
+    }
+
+    /// Adaptive centering: the stick as measured from where the touch began.
+    fn centred(&mut self, settings: &Settings, at: Option<[f32; 2]>) -> [f32; 2] {
+        let Some([x, y]) = at else {
+            self.origin = None;
+            return [0.0; 2];
+        };
+        let radius = |key, default: f32| settings.number(key).map_or(default, |v| v / FULL_SCALE);
+        let [ox, oy] = *self.origin.get_or_insert_with(|| {
+            // A touch outside the starting area counts from its edge.
+            let (reach, out) = (radius("virtual_cap_size", 1.0), x.hypot(y));
+            if out > reach { [x / out * reach, y / out * reach] } else { [x, y] }
+        });
+        let range = radius("virtual_stick_throw", ADAPTIVE_RANGE).max(0.05);
+        let v = [(x - ox) / range, (y - oy) / range];
+        let length = v[0].hypot(v[1]).max(1.0);
+        v.map(|a| a / length)
+    }
+}
+
+/// What "trigger dampening" leaves of a source's movement just now.
+fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadInput) -> f32 {
+    // Off, right, left or both on the soft pull; then the same on soft or full.
+    let Some(kind @ 1..=6) = settings.number("mouse_dampening_trigger").map(|v| v as i32) else { return 1.0 };
+    let pulled = |side: usize| {
+        let source = [Source::LeftTrigger, Source::RightTrigger][side];
+        let soft = view.get(&source).and_then(|v| v.settings.number("edge_binding_radius"))
+            .map_or(TRIGGER_SOFT_PULL, |v| v / FULL_SCALE);
+        let value = pad.triggers[side];
+        value >= soft.max(0.01) && (kind > 3 || value < TRIGGER_FULL_PULL)
+    };
+    let sides: &[usize] = match (kind - 1) % 3 {
+        0 => &[1],
+        1 => &[0],
+        _ => &[0, 1],
+    };
+    if !sides.iter().any(|&side| pulled(side)) {
+        return 1.0;
+    }
+    1.0 - (settings.number("mouse_trigger_clamp_amount").unwrap_or(DAMPENING_AMOUNT) / 100.0).clamp(0.0, 1.0)
+}
+
 // ------------------------------------------------------------------ engine
 
 /// One source as the current action set, layers and mode shifts have it.
@@ -1871,7 +2021,7 @@ pub struct Engine {
     chords: Option<Box<Engine>>,
     chording: bool,
     last_step: Option<Duration>,
-    last_touch: HashMap<Source, [f32; 2]>,
+    motions: HashMap<Source, Motion>,
     gyro_button: bool,
     gyro_toggled: bool,
 }
@@ -1895,7 +2045,7 @@ impl Engine {
             chords: None,
             chording: false,
             last_step: None,
-            last_touch: HashMap::new(),
+            motions: HashMap::new(),
             gyro_button: false,
             gyro_toggled: false,
         };
@@ -2024,7 +2174,7 @@ impl Engine {
                 other => if fired { changes.push(other.clone()) },
             });
         }
-        self.run_analog(pad, preferences, elapsed, &mut out);
+        self.run_analog(pad, preferences, elapsed, now, &mut out);
         out.menu = self.menu(now);
         self.apply_changes(changes, shifts, held_layers);
         if let Some(at) = out.commands.iter().position(|c| *c == System::Keyboard) {
@@ -2071,7 +2221,7 @@ impl Engine {
         self.flicks.clear();
         self.menus.clear();
         self.pulls = Default::default();
-        self.last_touch.clear();
+        self.motions.clear();
     }
 
     fn apply_changes(&mut self, changes: Vec<Action>, shifts: Vec<(Source, usize)>, held_layers: Vec<usize>) {
@@ -2204,12 +2354,12 @@ impl Engine {
         }
     }
 
-    fn run_analog(&mut self, pad: &PadInput, preferences: &Preferences, elapsed: Duration, out: &mut PadOutput) {
+    fn run_analog(&mut self, pad: &PadInput, preferences: &Preferences, elapsed: Duration, now: Duration, out: &mut PadOutput) {
         let seconds = elapsed.as_secs_f32();
-        let mut touching = HashMap::new();
         let gyro_on = self.gyro_enabled(pad);
         let mut sticks = [[0.0f32; 2]; 2];
         self.flicks.retain(|source, _| self.view.get(source).is_some_and(|view| matches!(view.analog, Analog::Flick(_))));
+        self.motions.retain(|source, _| self.view.contains_key(source));
         for (&source, view) in &self.view {
             let preference = match source {
                 Source::LeftStick => preferences.left_deadzone,
@@ -2230,14 +2380,23 @@ impl Engine {
                 }
                 v
             };
-            let mut push = |side: usize, v: [f32; 2]| (0..2).for_each(|i| sticks[side][i] += v[i]);
+            let damp = dampening(&self.view, &view.settings, pad);
+            let mut push = |side: usize, v: [f32; 2]| (0..2).for_each(|i| sticks[side][i] += v[i] * damp);
+            // Mouse movement from this source.
+            let mut moved = [0.0f32; 2];
             match view.analog {
                 Analog::None => {}
-                Analog::Stick(response, side) => push(side, response.stick(vector(), preference)),
+                Analog::Stick(response, side) => {
+                    let mut v = vector();
+                    if source.is_pad() && view.settings.flag("adaptive_centering") {
+                        let motion = self.motions.entry(source).or_default();
+                        v = motion.centred(&view.settings, pad.touch_on(source).is_some_and(|t| t.down).then_some(v));
+                    }
+                    push(side, response.stick(v, preference));
+                }
                 Analog::StickMouse(response, sensitivity) => {
                     let [x, y] = response.stick(vector(), preference);
-                    out.motion[0] += x * STICK_MOUSE_SPEED * sensitivity * seconds;
-                    out.motion[1] -= y * STICK_MOUSE_SPEED * sensitivity * seconds;
+                    moved = [x * STICK_MOUSE_SPEED * sensitivity * seconds, -y * STICK_MOUSE_SPEED * sensitivity * seconds];
                 }
                 Analog::Trigger(response, target) => {
                     if let (Some(side), Some(target)) = (source.trigger_side(), target) {
@@ -2245,17 +2404,23 @@ impl Engine {
                     }
                 }
                 Analog::PadMouse(speed) => {
-                    let Some(touch) = pad.touch_on(source).filter(|t| t.down) else { continue };
-                    if let Some([x, y]) = self.last_touch.get(&source) {
-                        out.motion[0] += (touch.x - x) * PAD_MOUSE_SPEED * speed[0];
-                        out.motion[1] += (touch.y - y) * PAD_MOUSE_SPEED * speed[1];
-                    }
-                    touching.insert(source, [touch.x, touch.y]);
+                    let motion = self.motions.entry(source).or_default();
+                    let step = motion.follow(pad.touch_on(source).filter(|t| t.down), seconds);
+                    let [x, y] = match step {
+                        Some(step) => step,
+                        None if view.settings.flag("trackball") => motion.glide(&view.settings, seconds),
+                        None => [0.0; 2],
+                    };
+                    moved = [x * PAD_MOUSE_SPEED * speed[0], y * PAD_MOUSE_SPEED * speed[1]];
+                }
+                Analog::PadStick(response, side) => {
+                    let motion = self.motions.entry(source).or_default();
+                    let v = motion.camera(&view.settings, pad.touch_on(source).filter(|t| t.down), seconds, now);
+                    push(side, response.stick(v, preference));
                 }
                 Analog::GyroMouse(speed) => {
                     if let Some([pitch, yaw, _]) = pad.gyro.filter(|_| gyro_on) {
-                        out.motion[0] -= yaw * GYRO_MOUSE_SPEED * speed[0] * seconds;
-                        out.motion[1] -= pitch * GYRO_MOUSE_SPEED * speed[1] * seconds;
+                        moved = [-yaw * GYRO_MOUSE_SPEED * speed[0] * seconds, -pitch * GYRO_MOUSE_SPEED * speed[1] * seconds];
                     }
                 }
                 Analog::Flick(stick) => {
@@ -2268,8 +2433,17 @@ impl Engine {
                     }
                 }
             }
+            let mut moved = moved.map(|a| a * damp);
+            // Small movements are saved up for games that drop them.
+            if let Some(threshold) = view.settings.number("mouse_move_threshold").filter(|t| *t > 0.0)
+                && matches!(view.analog, Analog::StickMouse(..) | Analog::PadMouse(_) | Analog::GyroMouse(_))
+            {
+                let held = &mut self.motions.entry(source).or_default().held;
+                (0..2).for_each(|i| held[i] += moved[i]);
+                moved = if held[0].hypot(held[1]) >= threshold { std::mem::take(held) } else { [0.0; 2] };
+            }
+            (0..2).for_each(|i| out.motion[i] += moved[i]);
         }
-        self.last_touch = touching;
         [out.left, out.right] = sticks.map(|v| v.map(|a| a.clamp(-1.0, 1.0)));
     }
 
