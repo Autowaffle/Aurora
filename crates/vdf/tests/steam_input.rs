@@ -404,3 +404,53 @@ fn hip_fire_skips_the_soft_pull_of_a_quick_pull() {
         assert_eq!(pull(&mut rig, 0.0, 100), 0);
     }
 }
+
+/// Turn the right stick by `degrees` from `from`, clockwise, a little at a time.
+fn turn(rig: &mut Rig, from: f32, degrees: f32) -> Vec<PadOutput> {
+    let steps = (degrees.abs() / 2.0) as usize;
+    let mut out = Vec::new();
+    for i in 0..=steps {
+        let angle = (from + degrees * i as f32 / steps as f32).to_radians();
+        out.extend(rig.collect(PadInput { right: [angle.sin(), angle.cos()], ..Default::default() }, 2));
+    }
+    out.extend(rig.collect(PadInput { right: [(from + degrees).to_radians().sin(), (from + degrees).to_radians().cos()], ..Default::default() }, 400));
+    out
+}
+
+/// How often `button` was pressed.
+fn presses(out: &[PadOutput], button: u16) -> usize {
+    out.windows(2).filter(|w| w[0].buttons & button == 0 && w[1].buttons & button != 0).count()
+}
+
+fn wheel(inputs: &[(&str, &str)]) -> Rig {
+    let inputs: String = inputs.iter().map(|(name, button)| format!(
+        r#""{name}" {{ "activators" {{ "Full_Press" {{ "bindings" {{ "binding" "xinput_button {button}" }} }} }} }} "#)).collect();
+    Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "scrollwheel" "inputs" {{ {inputs} }} "settings" {{ "scroll_angle" "40" }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "right_joystick active" }} }} }}"#))
+}
+
+#[test]
+fn scroll_wheel_counts_notches_each_way() {
+    let mut rig = wheel(&[("scroll_clockwise", "A"), ("scroll_counterclockwise", "B")]);
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    let out = turn(&mut rig, 0.0, 125.0);
+    assert_eq!((presses(&out, A), presses(&out, B)), (3, 0));
+    let out = turn(&mut rig, 125.0, -95.0);
+    assert_eq!((presses(&out, A), presses(&out, B)), (0, 2));
+    // The wheel is not the stick.
+    assert!(out.iter().all(|o| o.right == [0.0, 0.0]));
+    // Let go and take it up elsewhere: that is no turn.
+    rig.hold(PadInput::default(), 20);
+    let out = rig.collect(PadInput { right: [-1.0, 0.0], ..Default::default() }, 100);
+    assert_eq!(presses(&out, A) + presses(&out, B), 0);
+}
+
+#[test]
+fn scroll_wheel_steps_through_a_list() {
+    let mut rig = wheel(&[("scroll_wheel_list_0", "A"), ("scroll_wheel_list_1", "B"), ("scroll_wheel_list_2", "X")]);
+    let out = turn(&mut rig, 0.0, 165.0);
+    // Four notches: the three items and round to the first again.
+    assert_eq!((presses(&out, A), presses(&out, B), presses(&out, X)), (2, 1, 1));
+    let out = turn(&mut rig, 165.0, -55.0);
+    assert_eq!((presses(&out, A), presses(&out, X)), (0, 1));
+}

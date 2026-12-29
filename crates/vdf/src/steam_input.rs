@@ -292,7 +292,25 @@ names!(Input {
     BackLeftUpper => "button_back_left_upper",
     BackRightUpper => "button_back_right_upper",
     Capture => "button_capture",
+    Clockwise => "scroll_clockwise",
+    CounterClockwise => "scroll_counterclockwise",
+    Item0 => "scroll_wheel_list_0",
+    Item1 => "scroll_wheel_list_1",
+    Item2 => "scroll_wheel_list_2",
+    Item3 => "scroll_wheel_list_3",
+    Item4 => "scroll_wheel_list_4",
+    Item5 => "scroll_wheel_list_5",
+    Item6 => "scroll_wheel_list_6",
+    Item7 => "scroll_wheel_list_7",
+    Item8 => "scroll_wheel_list_8",
+    Item9 => "scroll_wheel_list_9",
 });
+
+/// The items a scroll wheel can step through.
+const LIST: [Input; 10] = [
+    Input::Item0, Input::Item1, Input::Item2, Input::Item3, Input::Item4,
+    Input::Item5, Input::Item6, Input::Item7, Input::Item8, Input::Item9,
+];
 
 impl Source {
     fn label(self) -> &'static str {
@@ -909,6 +927,7 @@ impl Layout {
             "joystick_move" => source.is_stick() || source.is_pad() || source == Source::Dpad,
             "joystick_camera" | "mouse_joystick" => source.is_stick() || source == Source::Gyro,
             "joystick_mouse" => source.is_stick() || source == Source::Dpad,
+            "scrollwheel" => source.is_stick() || source.is_pad(),
             "absolute_mouse" | "relative_mouse" => source.is_stick() || source.is_pad() || source == Source::Gyro,
             "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
             _ => false,
@@ -1046,6 +1065,88 @@ impl Pull {
             }
         }
         (self.soft, full)
+    }
+}
+
+// ------------------------------------------------------------------ scroll wheel
+
+/// Degrees of turning from one notch to the next where the layout names none,
+/// and how far out a stick has to be to turn the wheel. Estimates until measured.
+const WHEEL_STEP: f32 = 30.0;
+const WHEEL_DEADZONE: f32 = 0.5;
+/// How long each notch holds its button, and the pause before the next one.
+const NOTCH: Duration = Duration::from_millis(30);
+const NOTCH_GAP: Duration = Duration::from_millis(10);
+
+/// A stick or trackpad being circled.
+#[derive(Debug, Clone, Default)]
+struct Wheel {
+    angle: Option<f32>,
+    travelled: f32,
+    /// The list item last reached.
+    item: Option<usize>,
+    waiting: VecDeque<Input>,
+    on: Option<Input>,
+    until: Duration,
+}
+
+impl Wheel {
+    fn step(&mut self, source: Source, view: &SourceView, pad: &PadInput, now: Duration) {
+        let settings = &view.settings;
+        let [x, y] = pad.vector(source);
+        let deadzone = settings.number("deadzone").map_or(WHEEL_DEADZONE, |v| v / FULL_SCALE);
+        // A trackpad can also be a wheel that is stroked sideways or up and down.
+        let (position, round) = match settings.number("scroll_type") {
+            Some(1.0) if source.is_pad() => (x * 180.0, false),
+            Some(2.0) if source.is_pad() => (-y * 180.0, false),
+            _ => (-y.atan2(x).to_degrees(), true),
+        };
+        let held = if source.is_pad() { pad.touch_on(source).is_some_and(|t| t.down) } else { true };
+        if held && (!round || x.hypot(y) >= deadzone) {
+            if let Some(last) = self.angle {
+                let moved = position - last;
+                self.travelled += if round { (moved + 180.0).rem_euclid(360.0) - 180.0 } else { moved };
+            }
+            self.angle = Some(position);
+        } else {
+            (self.angle, self.travelled) = (None, 0.0);
+        }
+        let notch = settings.number("scroll_angle").unwrap_or(WHEEL_STEP).clamp(5.0, 180.0);
+        let bound = |input| view.inputs.iter().any(|(i, _)| *i == input);
+        let items = LIST.iter().rposition(|item| bound(*item)).map_or(0, |last| last + 1);
+        while self.travelled.abs() >= notch {
+            let clockwise = (self.travelled > 0.0) != settings.flag("scroll_invert");
+            self.travelled -= notch.copysign(self.travelled);
+            self.waiting.push_back(if clockwise { Input::Clockwise } else { Input::CounterClockwise });
+            if items > 0 {
+                // Past its last item the list starts over, unless the layout says it ends there.
+                let wrap = settings.number("scroll_wrap").is_none_or(|v| v != 0.0);
+                let next = match (self.item, clockwise) {
+                    (None, true) => Some(0),
+                    (None, false) => Some(items - 1),
+                    (Some(item), true) if item + 1 < items => Some(item + 1),
+                    (Some(item), false) if item > 0 => Some(item - 1),
+                    (Some(_), true) => wrap.then_some(0),
+                    (Some(_), false) => wrap.then_some(items - 1),
+                };
+                if let Some(next) = next {
+                    self.item = Some(next);
+                    self.waiting.push_back(LIST[next]);
+                }
+            }
+        }
+        // A wheel spun faster than games can follow doesn't run on afterwards.
+        while self.waiting.len() > 6 {
+            self.waiting.pop_front();
+        }
+        self.waiting.retain(|input| bound(*input));
+        if now >= self.until {
+            if self.on.take().is_some() {
+                self.until = now + NOTCH_GAP;
+            } else if let Some(next) = self.waiting.pop_front() {
+                (self.on, self.until) = (Some(next), now + NOTCH);
+            }
+        }
     }
 }
 
@@ -1217,6 +1318,7 @@ pub struct Engine {
     states: Vec<BindingState>,
     slots: HashMap<(Source, Input), Slot>,
     pulls: [Pull; 2],
+    wheels: HashMap<Source, Wheel>,
     last_step: Option<Duration>,
     last_touch: HashMap<Source, [f32; 2]>,
     gyro_button: bool,
@@ -1235,6 +1337,7 @@ impl Engine {
             view: HashMap::new(),
             slots: HashMap::new(),
             pulls: Default::default(),
+            wheels: HashMap::new(),
             last_step: None,
             last_touch: HashMap::new(),
             gyro_button: false,
@@ -1402,6 +1505,10 @@ impl Engine {
             }
             slot.down = down;
         }
+        self.wheels.retain(|source, _| self.view.get(source).is_some_and(|view| view.mode == "scrollwheel"));
+        for (&source, view) in self.view.iter().filter(|(_, view)| view.mode == "scrollwheel") {
+            self.wheels.entry(source).or_default().step(source, view, pad, now);
+        }
         // Directions and soft pulls depend on the layout, so they follow it at once.
         let analog_inputs = |source, input| !BUTTONS.contains(&(source, input));
         for (&(source, input), slot) in &mut self.slots {
@@ -1413,6 +1520,9 @@ impl Engine {
             for &(input, binding) in view.inputs.iter().filter(|(input, _)| analog_inputs(source, *input)) {
                 let slot = self.slots.entry((source, input)).or_default();
                 slot.down = match source.trigger_side() {
+                    _ if view.mode == "scrollwheel" && input != Input::Edge => {
+                        self.wheels.get(&source).is_some_and(|wheel| wheel.on == Some(input))
+                    }
                     Some(side) => input == Input::Edge && pulls[side].0,
                     None if self.layout.cut.contains(&(source, input)) => is_past(pad.vector(source), input, 0.5),
                     None => view.pressed(pad, source, input, slot.down, now),
