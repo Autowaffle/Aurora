@@ -9,6 +9,10 @@
 //! takes the mouse. Wayland has no way to take the keyboard from a game's own
 //! window, so the game hears keys too.
 //!
+//! A game can lock the pointer where it is, and only the game can let go of
+//! it. The compositor still says how the mouse moves, so the overlay's pointer
+//! is moved by that. The game hears the mouse too for as long as it holds it.
+//!
 //! The game's connection is shared with code that doesn't know about this
 //! layer. Compositors name a client's outputs in events on its surfaces
 //! (`wl_surface.enter`), so an output bound here would reach the game's own
@@ -95,6 +99,34 @@ static XDG_MANAGER: Interface = Interface {
     version: 3,
     request_count: 2,
     requests: XDG_MANAGER_REQUESTS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+/// `relative-pointer-unstable-v1`: how the mouse moves, also while the pointer
+/// itself is held in place.
+static RELATIVE_POINTER_REQUESTS: [Message; 1] = [message(c"destroy", c"", NO_TYPES.0.as_ptr())];
+static RELATIVE_POINTER_EVENTS: [Message; 1] = [message(c"relative_motion", c"uuffff", NO_MORE_TYPES.0.as_ptr())];
+static NO_MORE_TYPES: Types<6> = Types([ptr::null(); 6]);
+static RELATIVE_POINTER: Interface = Interface {
+    name: c"zwp_relative_pointer_v1".as_ptr(),
+    version: 1,
+    request_count: 1,
+    requests: RELATIVE_POINTER_REQUESTS.as_ptr(),
+    event_count: 1,
+    events: RELATIVE_POINTER_EVENTS.as_ptr(),
+};
+// The new object's interface; the pointer is checked by the compositor.
+static GET_RELATIVE_POINTER_TYPES: Types<2> = Types([&RELATIVE_POINTER, ptr::null()]);
+static RELATIVE_MANAGER_REQUESTS: [Message; 2] = [
+    message(c"destroy", c"", NO_TYPES.0.as_ptr()),
+    message(c"get_relative_pointer", c"no", GET_RELATIVE_POINTER_TYPES.0.as_ptr()),
+];
+static RELATIVE_MANAGER: Interface = Interface {
+    name: c"zwp_relative_pointer_manager_v1".as_ptr(),
+    version: 1,
+    request_count: 2,
+    requests: RELATIVE_MANAGER_REQUESTS.as_ptr(),
     event_count: 0,
     events: ptr::null(),
 };
@@ -308,6 +340,8 @@ struct Window {
     compositor: Proxy,
     subcompositor: Proxy,
     shm: Proxy,
+    relative_manager: Proxy,
+    relative: Proxy,
     /// Buffer pixels per surface unit, as of when the overlay last opened.
     scale: f32,
     xkb: *mut c_void,
@@ -317,8 +351,12 @@ struct Window {
     repeat_every: Option<Duration>,
     repeating: Option<Held>,
     shield: Option<Shield>,
-    /// The pointer is over the shield, at this place in surface units.
-    over: Option<(f32, f32)>,
+    /// Where the overlay's pointer is, in surface units.
+    at: Option<(f32, f32)>,
+    /// How far the mouse has moved without the pointer saying where it is.
+    moved_by: (f32, f32),
+    /// The pointer said where it is, so `moved_by` is already counted.
+    placed: bool,
     events: Vec<Input>,
     held: HeldInputs,
     was_open: bool,
@@ -392,6 +430,8 @@ impl Window {
             compositor: ptr::null_mut(),
             subcompositor: ptr::null_mut(),
             shm: ptr::null_mut(),
+            relative_manager: ptr::null_mut(),
+            relative: ptr::null_mut(),
             scale: 1.0,
             xkb: unsafe { (lib.xkb_context_new)(0) },
             keymap: ptr::null_mut(),
@@ -400,7 +440,9 @@ impl Window {
             repeat_every: Some(Duration::from_millis(40)),
             repeating: None,
             shield: None,
-            over: None,
+            at: None,
+            moved_by: (0.0, 0.0),
+            placed: false,
             events: Vec::new(),
             held: HeldInputs::default(),
             was_open: false,
@@ -439,6 +481,8 @@ impl Window {
     }
 
     unsafe fn drop_pointer(&mut self) {
+        let relative = std::mem::replace(&mut self.relative, ptr::null_mut());
+        unsafe { self.lib.end(relative, 0) };
         let pointer = std::mem::replace(&mut self.pointer, ptr::null_mut());
         if !pointer.is_null() {
             unsafe {
@@ -448,17 +492,21 @@ impl Window {
     }
 
     unsafe fn pump(&mut self) {
-        unsafe { (self.lib.dispatch_pending)(self.display, self.queue) };
+        unsafe {
+            self.watch_movement();
+            (self.lib.dispatch_pending)(self.display, self.queue);
+        }
+        self.settle();
+        self.placed = false;
         let open = shared().is_open();
         if open {
             unsafe { self.raise_shield() };
         } else if self.shield.is_some() || self.was_open {
             unsafe { self.lower_shield() };
             // Let the overlay forget anything still held.
-            let (x, y) = self.position(self.over.unwrap_or_default());
+            let (x, y) = self.position(self.place());
             self.events.extend(self.held.release_all(x, y));
             self.repeating = None;
-            self.over = None;
         }
         self.was_open = open;
         if open
@@ -481,6 +529,47 @@ impl Window {
             let mods = unsafe { self.mods() };
             shared().send_input(mods, std::mem::take(&mut self.events));
         }
+    }
+
+    /// Ask how the mouse moves, once there is a mouse.
+    unsafe fn watch_movement(&mut self) {
+        if !self.relative.is_null() || self.pointer.is_null() || self.relative_manager.is_null() {
+            return;
+        }
+        let (lib, manager) = (self.lib, self.relative_manager);
+        unsafe {
+            self.relative =
+                (lib.marshal)(manager, 1, (&raw const RELATIVE_POINTER).cast(), (lib.version)(manager), 0, ptr::null_mut::<c_void>(), self.pointer);
+            (lib.add_listener)(self.relative, (&raw const RELATIVE).cast(), (self as *mut Window).cast());
+        }
+    }
+
+    /// The overlay's pointer, in the middle until the mouse has been seen.
+    fn place(&self) -> (f32, f32) {
+        self.at.unwrap_or_else(|| {
+            let (w, h) = self.extent();
+            (w / 2.0, h / 2.0)
+        })
+    }
+
+    /// The game's window in surface units.
+    fn extent(&self) -> (f32, f32) {
+        let (w, h) = *shared().size.lock().unwrap_or_else(|e| e.into_inner());
+        (w as f32 / self.scale, h as f32 / self.scale)
+    }
+
+    /// Move the overlay's pointer by what the mouse did, if the real one
+    /// didn't move with it: a game is holding it.
+    fn settle(&mut self) {
+        let (dx, dy) = std::mem::take(&mut self.moved_by);
+        if self.placed || (dx, dy) == (0.0, 0.0) || !shared().is_open() {
+            return;
+        }
+        let (at, extent) = (self.place(), self.extent());
+        let at = moved(at, (dx, dy), extent);
+        self.at = Some(at);
+        let (x, y) = self.position(at);
+        push_event(&mut self.events, &mut self.held, Input::Move { x, y });
     }
 
     /// Surface units to the game's buffer pixels.
@@ -625,6 +714,9 @@ impl Drop for Window {
             if !self.seat.is_null() {
                 if (lib.version)(self.seat) >= 5 { lib.end(self.seat, 3) } else { (lib.destroy)(self.seat) }
             }
+            if !self.relative_manager.is_null() {
+                lib.end(self.relative_manager, 0);
+            }
             if !self.subcompositor.is_null() {
                 lib.end(self.subcompositor, 0);
             }
@@ -683,6 +775,7 @@ unsafe extern "C" fn global(data: *mut c_void, registry: Proxy, name: u32, inter
         b"wl_compositor" => w.compositor = bind(lib.compositor, version.min(4)),
         b"wl_subcompositor" => w.subcompositor = bind(lib.subcompositor, 1),
         b"wl_shm" => w.shm = bind(lib.shm, 1),
+        b"zwp_relative_pointer_manager_v1" => w.relative_manager = bind((&raw const RELATIVE_MANAGER).cast(), 1),
         _ => {}
     }
 }
@@ -763,7 +856,6 @@ unsafe extern "C" fn capabilities(data: *mut c_void, seat: Proxy, caps: u32) {
     // 1 pointer, 2 keyboard. A device can be unplugged and come back.
     if caps & 1 == 0 {
         unsafe { w.drop_pointer() };
-        w.over = None;
     }
     if caps & 2 == 0 {
         unsafe { w.drop_keyboard() };
@@ -879,6 +971,9 @@ static POINTER: PointerListener = PointerListener {
     axis_discrete,
 };
 
+// Every surface the pointer can be on here is the game's or the overlay's. One
+// that holds the pointer keeps it on the game's, under the see-through one.
+
 unsafe extern "C" fn pointer_enter(data: *mut c_void, pointer: Proxy, serial: u32, surface: Proxy, x: i32, y: i32) {
     let w = unsafe { me(data) };
     if w.shield.as_ref().is_some_and(|s| s.surface == surface) {
@@ -888,37 +983,60 @@ unsafe extern "C" fn pointer_enter(data: *mut c_void, pointer: Proxy, serial: u3
             let version = (w.lib.version)(pointer);
             (w.lib.marshal)(pointer, 0, ptr::null(), version, 0, serial, ptr::null_mut::<c_void>(), 0i32, 0i32);
         }
-        w.moved(fixed(x), fixed(y));
     }
+    w.put(fixed(x), fixed(y));
 }
 
 unsafe extern "C" fn pointer_leave(data: *mut c_void, _: Proxy, _: u32, surface: Proxy) {
     let w = unsafe { me(data) };
     if w.shield.as_ref().is_some_and(|s| s.surface == surface) {
-        w.over = None;
         w.events.push(Input::Leave);
     }
 }
 
 unsafe extern "C" fn motion(data: *mut c_void, _: Proxy, _: u32, x: i32, y: i32) {
-    let w = unsafe { me(data) };
-    if w.over.is_some() {
-        w.moved(fixed(x), fixed(y));
-    }
+    unsafe { me(data) }.put(fixed(x), fixed(y));
 }
 
 impl Window {
-    fn moved(&mut self, x: f32, y: f32) {
-        self.over = Some((x, y));
-        let (x, y) = self.position((x, y));
-        push_event(&mut self.events, &mut self.held, Input::Move { x, y });
+    /// The pointer says where it is.
+    fn put(&mut self, x: f32, y: f32) {
+        self.at = Some((x, y));
+        self.placed = true;
+        if shared().is_open() {
+            let (x, y) = self.position((x, y));
+            push_event(&mut self.events, &mut self.held, Input::Move { x, y });
+        }
     }
+}
+
+#[repr(C)]
+struct RelativeListener {
+    motion: unsafe extern "C" fn(*mut c_void, Proxy, u32, u32, i32, i32, i32, i32),
+}
+
+static RELATIVE: RelativeListener = RelativeListener { motion: relative_motion };
+
+unsafe extern "C" fn relative_motion(data: *mut c_void, _: Proxy, _: u32, _: u32, dx: i32, dy: i32, _: i32, _: i32) {
+    let w = unsafe { me(data) };
+    w.moved_by.0 += fixed(dx);
+    w.moved_by.1 += fixed(dy);
+}
+
+/// `at` moved by `by`, kept inside the window.
+fn moved(at: (f32, f32), by: (f32, f32), extent: (f32, f32)) -> (f32, f32) {
+    let keep = |v: f32, edge: f32| v.min(edge - 1.0).max(0.0);
+    (keep(at.0 + by.0, extent.0), keep(at.1 + by.1, extent.1))
 }
 
 unsafe extern "C" fn button(data: *mut c_void, _: Proxy, _: u32, _: u32, button: u32, state: u32) {
     let w = unsafe { me(data) };
-    let Some(at) = w.over else { return };
-    let (x, y) = w.position(at);
+    if !shared().is_open() {
+        return;
+    }
+    // Count movement that came before the click.
+    w.settle();
+    let (x, y) = w.position(w.place());
     // The kernel's codes: left, right, middle, side, extra.
     let button = match button {
         0x110 => 0,
@@ -936,7 +1054,7 @@ const NOTCH: f32 = 15.0;
 
 unsafe extern "C" fn axis(data: *mut c_void, _: Proxy, _: u32, axis: u32, value: i32) {
     let w = unsafe { me(data) };
-    if w.over.is_none() {
+    if !shared().is_open() {
         return;
     }
     // Wayland counts down and right as positive; the overlay counts up.
@@ -960,5 +1078,11 @@ mod tests {
         // Rotated.
         assert_eq!(scale_of((2560, 1440), (1440, 2560)), 1.0);
         assert_eq!(scale_of((2560, 1440), (0, 0)), 1.0);
+    }
+
+    #[test]
+    fn a_held_pointer_moves_inside_the_window() {
+        assert_eq!(moved((10.0, 10.0), (5.0, -3.0), (100.0, 50.0)), (15.0, 7.0));
+        assert_eq!(moved((10.0, 10.0), (-30.0, 90.0), (100.0, 50.0)), (0.0, 49.0));
     }
 }
