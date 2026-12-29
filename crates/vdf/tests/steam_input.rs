@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 use vdf::controller::{Control, LayoutDocument, Output};
-use vdf::steam_input::{Engine, Layout, PadInput, PadOutput, Preferences, System, Touch};
+use vdf::steam_input::{Engine, Layout, MenuKind, PadInput, PadOutput, Preferences, System, Touch};
 
 const PREFERENCES: Preferences = Preferences { left_deadzone: 0.15, right_deadzone: 0.15, trigger_threshold: 0.10 };
 const A: u16 = 0x1000;
@@ -343,13 +343,13 @@ fn mouse_from_sticks_gyro_and_trackpads() {
 #[test]
 fn names_what_it_cannot_do() {
     let text = r#""controller_mappings" {
-        "group" { "id" "0" "mode" "radial_menu" }
+        "group" { "id" "0" "mode" "mouse_region" }
         "group" { "id" "1" "mode" "flickstick" }
         "group" { "id" "2" "mode" "switches" "inputs" { "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action toggle_magnifier" } } } } } }
         "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "left_trackpad active" "1" "right_joystick inactive" "2" "switch active" } } }"#;
     let layout = Layout::compile(&LayoutDocument::parse(text).unwrap());
     // The inactive flick stick isn't missed.
-    assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action toggle_magnifier\"", "mode \"radial_menu\" on the left trackpad"]);
+    assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action toggle_magnifier\"", "mode \"mouse_region\" on the left trackpad"]);
 }
 
 /// A right trigger whose soft pull is X and whose full pull is Y.
@@ -491,6 +491,59 @@ fn flick_stick_turns_to_where_it_points_and_then_with_it() {
     assert_eq!(moved(rig.collect(stick(0.0, 0.0), 200)), 0.0);
     // Flicked to the left, the other way.
     assert!((moved(rig.collect(stick(-1.0, 0.0), 300)) + 900.0).abs() < 1.0);
+}
+
+/// A menu of four on the right stick: A, B, X and Y clockwise from the top.
+fn menu(mode: &str, settings: &str) -> Rig {
+    let inputs: String = ["A", "B", "X", "Y"].iter().enumerate().map(|(i, button)| format!(
+        r#""touch_menu_button_{i}" {{ "activators" {{ "Full_Press" {{ "bindings" {{ "binding" "xinput_button {button}, Item {button}" }} }} }} }} "#)).collect();
+    Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "{mode}" "inputs" {{ {inputs} }} "settings" {{ {settings} }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "right_joystick active" }} }} }}"#))
+}
+
+fn point(x: f32, y: f32, click: bool) -> PadInput {
+    PadInput { right: [x, y], buttons: if click { 0x0080 } else { 0 }, ..Default::default() }
+}
+
+#[test]
+fn radial_menu_shows_points_and_sends() {
+    // Click.
+    let mut rig = menu("radial_menu", "");
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 20).menu, None);
+    let out = rig.hold(point(1.0, 0.0, false), 20);
+    let shown = out.menu.expect("a menu");
+    assert_eq!((shown.kind, shown.selected), (MenuKind::Radial, Some(1)));
+    assert_eq!(shown.items, ["Item A", "Item B", "Item X", "Item Y"]);
+    assert_eq!((out.buttons, out.right), (0, [0.0, 0.0]));
+    assert_eq!(rig.hold(point(1.0, 0.0, true), 100).buttons, B);
+    assert_eq!(rig.hold(point(0.0, -1.0, false), 20).buttons, 0);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 100), PadOutput::default());
+
+    // On letting the stick go.
+    let mut rig = menu("radial_menu", r#""touchmenu_button_fire_type" "2""#);
+    assert_eq!(rig.hold(point(0.0, -1.0, false), 100).buttons, 0);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, X);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 100).buttons, 0);
+
+    // For as long as it is pointed at.
+    let mut rig = menu("radial_menu", r#""touchmenu_button_fire_type" "3""#);
+    assert_eq!(rig.hold(point(-1.0, 0.0, false), 200).buttons, Y);
+}
+
+#[test]
+fn hotbar_steps_along() {
+    let mut rig = menu("hotbar", r#""scroll_wrap" "1""#);
+    // Starting from the middle, one step for each push.
+    assert_eq!(rig.hold(point(1.0, 0.0, false), 200).menu.unwrap().selected, Some(2));
+    rig.hold(point(0.0, 0.0, false), 20);
+    assert_eq!(rig.hold(point(1.0, 0.0, false), 20).menu.unwrap().selected, Some(3));
+    rig.hold(point(0.0, 0.0, false), 20);
+    assert_eq!(rig.hold(point(1.0, 0.0, false), 20).menu.unwrap().selected, Some(0));
+    rig.hold(point(0.0, 0.0, false), 20);
+    assert_eq!(rig.hold(point(0.0, 0.0, true), 100).buttons, A);
+    assert!(rig.hold(point(0.0, 0.0, false), 1000).menu.is_some());
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 1000).menu, None);
 }
 
 #[test]

@@ -77,6 +77,8 @@ pub struct PadOutput {
     pub motion: [f32; 2],
     /// Things for Water itself to do, each asked for once in the step it was pressed.
     pub commands: Vec<System>,
+    /// The on-screen menu in use.
+    pub menu: Option<Menu>,
 }
 
 /// What Steam's system commands ask of the client.
@@ -85,6 +87,28 @@ pub enum System {
     Screenshot,
     Keyboard,
     QuitGame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Radial,
+    /// A touch menu's grid.
+    Grid,
+    Hotbar,
+}
+
+/// An on-screen menu, for the client to draw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Menu {
+    pub kind: MenuKind,
+    /// The label of every place, empty where nothing is bound.
+    pub items: Vec<String>,
+    pub selected: Option<usize>,
+    /// Where its middle is, as a share of the screen from the top left.
+    pub position: [f32; 2],
+    /// 1.0 is the normal size.
+    pub scale: f32,
+    pub opacity: f32,
 }
 
 /// The controller's own calibration, which layouts refer to as "controller preference".
@@ -256,12 +280,16 @@ impl Response {
 // ------------------------------------------------------------------ names
 
 macro_rules! names {
-    ($name:ident { $($id:ident => $first:literal $(| $more:literal)*),+ $(,)? }) => {
+    ($name:ident { $($id:ident => $first:literal $(| $more:literal)*),+ $(,)? } $($numbered:ident => $prefix:literal)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        enum $name { $($id),+ }
+        enum $name { $($id,)+ $($numbered(u8))? }
         impl $name {
             fn parse(text: &str) -> Option<Self> {
-                match text.to_ascii_lowercase().as_str() { $($first $(| $more)* => Some(Self::$id),)+ _ => None }
+                let text = text.to_ascii_lowercase();
+                $(if let Some(number) = text.strip_prefix($prefix) {
+                    return number.parse().ok().map(Self::$numbered);
+                })?
+                match text.as_str() { $($first $(| $more)* => Some(Self::$id),)+ _ => None }
             }
         }
     };
@@ -316,7 +344,7 @@ names!(Input {
     Item7 => "scroll_wheel_list_7",
     Item8 => "scroll_wheel_list_8",
     Item9 => "scroll_wheel_list_9",
-});
+} Entry => "touch_menu_button_");
 
 /// The items a scroll wheel can step through.
 const LIST: [Input; 10] = [
@@ -597,6 +625,8 @@ enum Analog {
 pub struct Layout {
     groups: Vec<Group>,
     bindings: Vec<Binding>,
+    /// What an on-screen menu calls each of them.
+    labels: Vec<String>,
     presets: Vec<Preset>,
     start: usize,
     /// Water's own per-control bindings, on top of every action set.
@@ -746,6 +776,26 @@ impl References<'_> {
     }
 }
 
+/// The name the player gave an input's first command, or else the command's own words.
+fn label(input: &Obj) -> String {
+    let commands = input.obj("activators").into_iter().flat_map(Obj::iter)
+        .filter_map(|(_, a)| a.as_obj())
+        .flat_map(|a| blocks(a, "bindings").flat_map(Obj::iter))
+        .filter_map(|(_, v)| v.as_str());
+    let mut fallback = String::new();
+    for command in commands {
+        let mut fields = command.split(',');
+        let words = fields.next().unwrap_or_default().trim();
+        if let Some(name) = fields.next().map(str::trim).filter(|name| !name.is_empty()) {
+            return name.to_string();
+        }
+        if fallback.is_empty() {
+            fallback = words.split_once(' ').map_or(words, |(_, rest)| rest).replace('_', " ");
+        }
+    }
+    fallback
+}
+
 fn digital_action(output: &Output) -> Option<Action> {
     Some(match output {
         Output::Unassigned => Action::Nothing,
@@ -800,7 +850,7 @@ impl Layout {
             }).collect(),
         }).collect();
         let mut layout = Self {
-            groups: Vec::new(), bindings: Vec::new(), start: presets.iter().position(|p| !p.layer).unwrap_or(0), presets,
+            groups: Vec::new(), bindings: Vec::new(), labels: Vec::new(), start: presets.iter().position(|p| !p.layer).unwrap_or(0), presets,
             digital_overrides: Vec::new(), analog_overrides: Vec::new(), cut: Vec::new(), unsupported: BTreeSet::new(),
         };
 
@@ -821,6 +871,7 @@ impl Layout {
                 };
                 inputs.push((input, layout.bindings.len()));
                 layout.bindings.push(activators);
+                layout.labels.push(label(raw));
             }
             // Turbo can also be switched on for a whole group.
             let settings = Settings::of(node);
@@ -944,6 +995,7 @@ impl Layout {
     fn bind_override(&mut self, source: Source, input: Input, action: Action) {
         self.digital_overrides.push((source, input, self.bindings.len()));
         self.bindings.push(vec![Activator::plain(action)]);
+        self.labels.push(String::new());
     }
 
     fn unsupported_mode(&self, source: Source, group: usize) -> Option<String> {
@@ -956,6 +1008,7 @@ impl Layout {
             "joystick_camera" | "mouse_joystick" => source.is_stick() || source == Source::Gyro,
             "joystick_mouse" => source.is_stick() || source == Source::Dpad,
             "scrollwheel" | "flickstick" => source.is_stick() || source.is_pad(),
+            "radial_menu" | "touch_menu" | "hotbar" => source.is_stick() || source.is_pad() || source == Source::Dpad,
             "absolute_mouse" | "relative_mouse" => source.is_stick() || source.is_pad() || source == Source::Gyro,
             "gyro_to_mouse" | "gyro_to_joystick" => source == Source::Gyro,
             _ => false,
@@ -1171,6 +1224,148 @@ impl Flick {
         self.left -= flick;
         turn + flick
     }
+}
+
+// ------------------------------------------------------------------ on-screen menus
+
+/// How far a stick has to be out to point at something in a menu, and how long
+/// a hotbar stays up after it was used. Estimates until measured.
+const MENU_DEADZONE: f32 = 0.5;
+const HOTBAR_LINGER: Duration = Duration::from_millis(1500);
+
+fn menu_kind(mode: &str) -> Option<MenuKind> {
+    match mode {
+        "radial_menu" => Some(MenuKind::Radial),
+        "touch_menu" => Some(MenuKind::Grid),
+        "hotbar" => Some(MenuKind::Hotbar),
+        _ => None,
+    }
+}
+
+/// What makes a menu send the place pointed at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fire {
+    Click,
+    ClickRelease,
+    /// When the stick or finger is let go.
+    TouchRelease,
+    /// For as long as it is pointed at.
+    Always,
+}
+
+impl Fire {
+    /// Steam's numbers, taken to count in the order its settings list the
+    /// choices. Neither that nor the default is confirmed yet.
+    fn of(settings: &Settings) -> Self {
+        match settings.number("touchmenu_button_fire_type").map(|v| v as i32) {
+            Some(1) => Self::ClickRelease,
+            Some(2) => Self::TouchRelease,
+            Some(3) => Self::Always,
+            _ => Self::Click,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MenuState {
+    selected: Option<usize>,
+    /// The place held down by a click, kept until it ends.
+    clicked: Option<usize>,
+    /// A place sent on its own, until then.
+    tap: Option<(usize, Duration)>,
+    touched: bool,
+    /// Hotbar: the stick has been moved sideways and not come back yet.
+    stepped: bool,
+    used: Option<Duration>,
+    on: Option<usize>,
+}
+
+impl MenuState {
+    fn step(&mut self, source: Source, view: &SourceView, pad: &PadInput, now: Duration) {
+        let settings = &view.settings;
+        let places = places(view);
+        let [x, y] = pad.vector(source);
+        let click = pad.pressed(source, Input::Click);
+        let deadzone = settings.number("touchmenu_inner_deadzone").map_or(MENU_DEADZONE, |v| v / FULL_SCALE);
+        let touched = match source {
+            _ if source.is_pad() => pad.touch_on(source).is_some_and(|t| t.down),
+            _ => x.hypot(y) >= if self.touched { deadzone - 0.05 } else { deadzone },
+        };
+        let last = self.selected;
+        if places == 0 {
+            self.selected = None;
+        } else if view.mode == "hotbar" {
+            // A finger points at its place; a stick or d-pad steps along the bar.
+            if source.is_pad() {
+                self.selected = touched.then(|| (((x + 1.0) / 2.0 * places as f32) as usize).min(places - 1));
+            } else {
+                let way = if touched && x.abs() > y.abs() { x.signum() as isize } else { 0 };
+                let here = self.selected.unwrap_or((places - 1) / 2).min(places - 1) as isize;
+                if way != 0 && !self.stepped {
+                    let next = here + way;
+                    self.selected = Some(if settings.flag("scroll_wrap") {
+                        next.rem_euclid(places as isize) as usize
+                    } else {
+                        next.clamp(0, places as isize - 1) as usize
+                    });
+                } else if click && self.selected.is_none() {
+                    self.selected = Some(here as usize);
+                }
+                self.stepped = way != 0;
+            }
+        } else {
+            self.selected = touched.then(|| {
+                if view.mode == "touch_menu" {
+                    let columns = columns(places);
+                    let rows = places.div_ceil(columns);
+                    let cell = |v: f32, n: usize| (((v + 1.0) / 2.0 * n as f32) as usize).min(n - 1);
+                    (cell(-y, rows) * columns + cell(x, columns)).min(places - 1)
+                } else {
+                    // Clockwise from the top.
+                    let share = x.atan2(y).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                    (share * places as f32).round() as usize % places
+                }
+            });
+        }
+        if touched || click || self.selected != last {
+            self.used = Some(now);
+        }
+        let fire = Fire::of(settings);
+        let was_clicked = self.clicked;
+        self.clicked = if click { self.clicked.or(self.selected.or(last)) } else { None };
+        let tapped = match fire {
+            Fire::ClickRelease => was_clicked.filter(|_| !click),
+            Fire::TouchRelease => last.filter(|_| self.touched && !touched),
+            _ => None,
+        };
+        if let Some(place) = tapped {
+            self.tap = Some((place, now + PULSE));
+        }
+        self.tap = self.tap.filter(|(_, end)| now < *end);
+        self.touched = touched;
+        self.on = match fire {
+            Fire::Click => self.clicked,
+            Fire::Always => self.selected.filter(|_| touched),
+            _ => self.tap.map(|(place, _)| place),
+        };
+    }
+
+    /// A radial or touch menu is up while it is used; a hotbar stays a little longer.
+    fn shown(&self, kind: MenuKind, now: Duration) -> bool {
+        self.touched || self.clicked.is_some()
+            || kind == MenuKind::Hotbar && self.used.is_some_and(|at| self.selected.is_some() && now - at < HOTBAR_LINGER)
+    }
+}
+
+/// How many places a menu has: what the layout says, or up to its last bound one.
+fn places(view: &SourceView) -> usize {
+    let bound = view.inputs.iter().filter_map(|(input, _)| match input { Input::Entry(n) => Some(usize::from(*n) + 1), _ => None }).max();
+    view.settings.number("touch_menu_button_count").map_or(bound.unwrap_or(0), |n| n.clamp(0.0, 21.0) as usize)
+}
+
+/// Columns of a touch menu's grid.
+pub fn columns(places: usize) -> usize {
+    (places as f32).sqrt().ceil().max(1.0) as usize
 }
 
 // ------------------------------------------------------------------ scroll wheel
@@ -1425,6 +1620,7 @@ pub struct Engine {
     pulls: [Pull; 2],
     wheels: HashMap<Source, Wheel>,
     flicks: HashMap<Source, Flick>,
+    menus: HashMap<Source, MenuState>,
     last_step: Option<Duration>,
     last_touch: HashMap<Source, [f32; 2]>,
     gyro_button: bool,
@@ -1445,6 +1641,7 @@ impl Engine {
             pulls: Default::default(),
             wheels: HashMap::new(),
             flicks: HashMap::new(),
+            menus: HashMap::new(),
             last_step: None,
             last_touch: HashMap::new(),
             gyro_button: false,
@@ -1546,6 +1743,7 @@ impl Engine {
             });
         }
         self.run_analog(pad, preferences, elapsed, &mut out);
+        out.menu = self.menu(now);
         self.apply_changes(changes, shifts, held_layers);
         out
     }
@@ -1581,6 +1779,32 @@ impl Engine {
         if stale {
             self.rebuild_view();
         }
+    }
+
+    /// The menu in use, the one used last if there are several.
+    fn menu(&self, now: Duration) -> Option<Menu> {
+        let (view, kind, state) = self.menus.iter()
+            .filter_map(|(source, state)| {
+                let view = self.view.get(source)?;
+                let kind = menu_kind(&view.mode)?;
+                state.shown(kind, now).then_some((*source, view, kind, state))
+            })
+            .max_by_key(|(source, .., state)| (state.used, *source))
+            .map(|(_, view, kind, state)| (view, kind, state))?;
+        let percent = |key, default: f32| view.settings.number(key).map_or(default, |v| v.clamp(0.0, 400.0) / 100.0);
+        let height = if kind == MenuKind::Hotbar { 0.85 } else { 0.5 };
+        let items = (0..places(view)).map(|place| {
+            view.inputs.iter().find(|(input, _)| *input == Input::Entry(place as u8))
+                .map_or_else(String::new, |(_, binding)| self.layout.labels[*binding].clone())
+        }).collect();
+        Some(Menu {
+            kind,
+            items,
+            selected: state.selected,
+            position: [percent("touch_menu_position_x", 0.5).min(1.0), percent("touch_menu_position_y", height).min(1.0)],
+            scale: percent("touch_menu_scale", 1.0).max(0.25),
+            opacity: percent("touch_menu_opacity", 0.9).clamp(0.1, 1.0),
+        })
     }
 
     fn neighbour_set(&self, step: isize) -> usize {
@@ -1619,6 +1843,10 @@ impl Engine {
         for (&source, view) in self.view.iter().filter(|(_, view)| view.mode == "scrollwheel") {
             self.wheels.entry(source).or_default().step(source, view, pad, now);
         }
+        self.menus.retain(|source, _| self.view.get(source).is_some_and(|view| menu_kind(&view.mode).is_some()));
+        for (&source, view) in self.view.iter().filter(|(_, view)| menu_kind(&view.mode).is_some()) {
+            self.menus.entry(source).or_default().step(source, view, pad, now);
+        }
         // Directions and soft pulls depend on the layout, so they follow it at once.
         let analog_inputs = |source, input| !BUTTONS.contains(&(source, input));
         for (&(source, input), slot) in &mut self.slots {
@@ -1632,6 +1860,9 @@ impl Engine {
                 slot.down = match source.trigger_side() {
                     _ if view.mode == "scrollwheel" && input != Input::Edge => {
                         self.wheels.get(&source).is_some_and(|wheel| wheel.on == Some(input))
+                    }
+                    _ if matches!(input, Input::Entry(_)) => {
+                        self.menus.get(&source).and_then(|menu| menu.on).is_some_and(|on| input == Input::Entry(on as u8))
                     }
                     Some(side) => input == Input::Edge && pulls[side].0,
                     None if self.layout.cut.contains(&(source, input)) => is_past(pad.vector(source), input, 0.5),
