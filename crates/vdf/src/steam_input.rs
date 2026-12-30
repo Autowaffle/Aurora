@@ -26,7 +26,10 @@ const TRIGGER_RELEASE: f32 = 0.6;
 const LONG_PRESS: Duration = Duration::from_millis(450);
 const DOUBLE_PRESS: Duration = Duration::from_millis(193);
 const STICK_EDGE: f32 = 25000.0 / FULL_SCALE;
-const DIRECTION_DEADZONE: f32 = 10000.0 / FULL_SCALE;
+/// How far out a stick presses a direction where the layout names no deadzone,
+/// and how much further in it lets go. Measured.
+const DIRECTION_DEADZONE: f32 = 0.37;
+const DIRECTION_SLACK: f32 = 0.04;
 /// Mouse speed of a fully deflected stick at 100% sensitivity, in pixels per second.
 const STICK_MOUSE_SPEED: f32 = 1500.0;
 /// Pixels per radian of controller rotation at 100% sensitivity.
@@ -51,9 +54,9 @@ const GLIDE_TIME: [f32; 3] = [1.0, 0.4, 0.15];
 const ADAPTIVE_RANGE: f32 = 0.6;
 /// The screen's shape, which mouse region needs to draw a circle.
 const SCREEN_ASPECT: f32 = 16.0 / 9.0;
-/// A mouse region's radius at size 100, as a share of the screen's height. An
-/// estimate until measured. The size is Steam's default.
-const REGION_RADIUS: f32 = 0.5;
+/// A mouse region's radius at size 100, as a share of the screen's height.
+/// Measured. The size is Steam's default.
+const REGION_RADIUS: f32 = 1.275;
 const REGION_SIZE: f32 = 80.0;
 /// The longest a camera command may take, whatever a layout says.
 const LONGEST_TURN: Duration = Duration::from_secs(5);
@@ -818,7 +821,8 @@ impl Region {
         // The sizes belong to the region; the response only flips.
         response.scale = [sign("invert_x"), sign("invert_y")];
         Self {
-            center: [percent("position_x", 50.0), percent("position_y", 50.0)].map(|v| v.min(1.0)),
+            // Steam counts the height from the bottom of the screen.
+            center: [percent("position_x", 50.0).min(1.0), 1.0 - percent("position_y", 50.0).min(1.0)],
             radius: [
                 radius / SCREEN_ASPECT * percent("sensitivity_horiz_scale", 100.0),
                 radius * percent("sensitivity_vert_scale", 100.0),
@@ -1412,17 +1416,20 @@ const SWEEP_UNITS: f32 = 8.0;
 const FRONT_ANGLE_UNITS: f32 = 4.0;
 const TIGHTNESS_FULL: f32 = 80.0;
 const DAMPENING_UNITS: f32 = 8.0;
-/// How far out the stick starts a flick and how long the flick takes, where
-/// the layout names neither. Estimates until measured.
-const FLICK_START: f32 = 0.9;
-const FLICK_TIME: f32 = 0.1;
-/// The flick at the lowest "tightness"; at the highest it is instant. Halfway
-/// is [`FLICK_TIME`].
-const FLICK_TIME_SMOOTHEST: f32 = 0.2;
+/// How far out the stick starts a flick where the layout doesn't say. Measured.
+const FLICK_START: f32 = 0.6;
+/// A flick closes on its target exponentially. This is the time constant at
+/// the lowest "tightness", in seconds; at the highest the flick is instant.
+/// Steam's defaults for flick and sweep tightness follow. Measured.
+const FLICK_SMOOTHING: f32 = 0.1;
+const FLICK_TIGHTNESS: f32 = 0.8;
+const SWEEP_TIGHTNESS: f32 = 0.7;
+/// What is left of a flick or a smoothed sweep under this many degrees is turned at once.
+const SETTLED: f32 = 0.1;
 /// How fast a flick goes with the stick only just past where it starts, as a
 /// share of its full rate at the outer deadzone.
 const FLICK_SLOWEST: f32 = 0.5;
-/// How long sweeping is smoothed over at the lowest "sweep tightness", in seconds.
+/// The time constant of sweeping at the lowest "sweep tightness", in seconds.
 const SWEEP_SMOOTHING: f32 = 0.1;
 
 /// A flick stick's settings.
@@ -1433,7 +1440,7 @@ struct FlickStick {
     start: f32,
     /// Where the flick reaches its full rate, if the layout says.
     full_rate: Option<f32>,
-    /// How long a flick takes, in seconds.
+    /// The time constant of a flick, in seconds.
     time: f32,
     /// Flicks land on multiples of this many degrees; 0 leaves them alone.
     snap: f32,
@@ -1459,10 +1466,10 @@ impl FlickStick {
             5 => settings.number("flickstick_forward_deadzone_angle").map_or(FRONT_ANGLE, |v| v / FRONT_ANGLE_UNITS) / 2.0,
             _ => 0.0,
         };
-        let tightness = |key| settings.number(key).map(|v| 1.0 - (v / TIGHTNESS_FULL).clamp(0.0, 1.0));
+        let loose = |key, default: f32| 1.0 - settings.number(key).map_or(default, |v| v / TIGHTNESS_FULL).clamp(0.0, 1.0);
         Self {
             full_rate: settings.number("deadzone_outer_radius").map(|v| (v / FULL_SCALE).clamp(0.0, 1.0)),
-            time: tightness("flickstick_snap_tightness").map_or(FLICK_TIME, |loose| loose * FLICK_TIME_SMOOTHEST),
+            time: loose("flickstick_snap_tightness", FLICK_TIGHTNESS) * FLICK_SMOOTHING,
             snap: match snap_mode {
                 1 => 180.0,
                 2 => 90.0,
@@ -1471,7 +1478,7 @@ impl FlickStick {
                 _ => 0.0,
             },
             forward,
-            smoothing: tightness("flickstick_sweep_tightness").map_or(0.0, |loose| loose * SWEEP_SMOOTHING),
+            smoothing: loose("flickstick_sweep_tightness", SWEEP_TIGHTNESS) * SWEEP_SMOOTHING,
             dampening: Some(settings.number("flickstick_depression_speed").map_or(DAMPENING_SPEED, |v| v / DAMPENING_UNITS))
                 .filter(|v| *v > 0.0),
             pixels_per_degree: sign * settings.number("flickstick_rotation_sensitivity").unwrap_or(FLICK_DOTS) / 360.0,
@@ -1496,9 +1503,8 @@ struct Flick {
     rested: bool,
     /// Where it pointed last, while it is pushed out. Degrees clockwise from ahead.
     angle: Option<f32>,
-    /// What is left of the flick, and how fast it goes, in degrees.
+    /// What is left of the flick, in degrees.
     left: f32,
-    speed: f32,
     /// Sweeping still being smoothed out, in degrees.
     sweeping: f32,
     /// How far out the stick has lately been.
@@ -1524,7 +1530,7 @@ impl Flick {
             }
             (true, None) if (self.rested || stick.on_awake) && angle.abs() > stick.forward => {
                 let target = if stick.snap > 0.0 { (angle / stick.snap).round() * stick.snap } else { angle };
-                (self.left, self.speed) = (target, target.abs() / stick.time.max(0.001));
+                self.left = target;
             }
             _ => {}
         }
@@ -1534,10 +1540,11 @@ impl Flick {
         let rate = stick.full_rate.filter(|full| *full > stick.start).map_or(1.0, |full| {
             FLICK_SLOWEST + (1.0 - FLICK_SLOWEST) * ((radius - stick.start) / (full - stick.start)).clamp(0.0, 1.0)
         });
-        let flick = self.left.abs().min(self.speed * rate * seconds).copysign(self.left);
+        let part = if stick.time > 0.0 { 1.0 - (-seconds * rate / stick.time).exp() } else { 1.0 };
+        let flick = if self.left.abs() < SETTLED { self.left } else { self.left * part };
         self.left -= flick;
         let share = if stick.smoothing > 0.0 { 1.0 - (-seconds / stick.smoothing).exp() } else { 1.0 };
-        let sweep = self.sweeping * share;
+        let sweep = if self.sweeping.abs() < SETTLED { self.sweeping } else { self.sweeping * share };
         self.sweeping -= sweep;
         sweep + flick
     }
@@ -1785,12 +1792,12 @@ pub fn columns(places: usize) -> usize {
 
 // ------------------------------------------------------------------ scroll wheel
 
-/// Degrees of turning from one notch to the next where the layout names none,
-/// and how far out a stick has to be to turn the wheel. Estimates until measured.
-const WHEEL_STEP: f32 = 30.0;
+/// Degrees of turning from one notch to the next where the layout names none
+/// (measured), and how far out a stick has to be to turn the wheel (an estimate).
+const WHEEL_STEP: f32 = 90.0;
 const WHEEL_DEADZONE: f32 = 0.5;
 /// How long each notch holds its button, and the pause before the next one.
-const NOTCH: Duration = Duration::from_millis(30);
+const NOTCH: Duration = Duration::from_millis(40);
 const NOTCH_GAP: Duration = Duration::from_millis(10);
 
 /// A stick or trackpad being circled.
@@ -2790,7 +2797,8 @@ impl SourceView {
 
     fn pressed(&self, pad: &PadInput, source: Source, input: Input, was_down: bool, now: Duration) -> bool {
         // Don't flicker on the threshold.
-        let slack = if was_down { 0.02 } else { 0.0 };
+        let named = self.settings.number("deadzone").is_some();
+        let slack = |wide: f32| if was_down { wide } else { 0.0 };
         let radius = |key, default: f32| self.settings.number(key).map_or(default, |v| v / FULL_SCALE);
         let v = pad.vector(source);
         let distance = v[0].hypot(v[1]);
@@ -2800,14 +2808,14 @@ impl SourceView {
             }
             let ring = radius("edge_binding_radius", STICK_EDGE);
             let ring = if self.mode == "flickstick" { radius("flickstick_command_binding_radius", ring) } else { ring };
-            let outside = distance >= ring - slack;
+            let outside = distance >= ring - slack(0.02);
             return outside != self.settings.flag("edge_binding_invert");
         }
         let needs_click = self.settings.number("requires_click").map_or(source.is_pad(), |v| v != 0.0);
         if needs_click && source.is_pad() && !pad.pressed(source, Input::Click) {
             return false;
         }
-        if distance <= (radius("deadzone", DIRECTION_DEADZONE) - slack).max(0.01) {
+        if distance <= (radius("deadzone", DIRECTION_DEADZONE) - slack(if named { 0.02 } else { DIRECTION_SLACK })).max(0.01) {
             return false;
         }
         if self.settings.number("layout") == Some(2.0) {
