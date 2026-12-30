@@ -124,7 +124,9 @@ fn deadzone_source_and_shape() {
     // Off means raw, "controller preference" means the calibration of the controller.
     near(Rig::new(&stick(r#""deadzone_enable_type" "0" "deadzone_inner_radius" "9000""#)).hold(left(0.05, 0.0), 2).left[0], 0.05);
     assert_eq!(Rig::new(&stick(r#""deadzone_enable_type" "1""#)).hold(left(0.14, 0.0), 2).left[0], 0.0);
-    near(Rig::new(&stick("")).hold(left(0.575, 0.0), 2).left[0], 0.5);
+    // The controller's own deadzone also puts the stick at its edge early.
+    near(Rig::new(&stick("")).hold(left(0.5075, 0.0), 2).left[0], 0.5);
+    near(Rig::new(&stick("")).hold(left(0.87, 0.0), 2).left[0], 1.0);
     // Old files have radii and no source.
     assert_eq!(Rig::new(&stick(r#""deadzone_inner_radius" "9830""#)).hold(left(0.29, 0.0), 2).left[0], 0.0);
 
@@ -818,6 +820,35 @@ fn mouse_joystick_sends_at_least_the_games_deadzone() {
     // The camera modes' own sensitivity scales the stick.
     let mut rig = on("right_joystick", "joystick_camera", r#""deadzone_enable_type" "0" "sensitivity" "50""#);
     near(rig.hold(PadInput { right: [1.0, 0.0], ..Default::default() }, 2).right[0], 0.5);
+}
+
+#[test]
+fn stick_shapes_match_what_steam_sent() {
+    let custom = |rest: &str| {
+        let settings = format!(r#""deadzone_enable_type" "2" "deadzone_inner_radius" "8000" {rest}"#);
+        Rig::new(&stick(&settings))
+    };
+    // Where the pad was put, and what Steam's virtual pad showed.
+    let check = |rest: &str, x: f32, y: f32, steam: [f32; 2]| {
+        let out = custom(rest).hold(left(x, y), 2).left;
+        for i in 0..2 {
+            assert!((out[i] - steam[i]).abs() < 0.012, "{rest} at {x},{y}: {out:?} is not {steam:?}");
+        }
+    };
+    let square = r#""deadzone_shape" "2" "deadzone_outer_radius" "29000""#;
+    check(square, 0.3827, 0.9239, [0.275, 1.0]);
+    check(square, 0.3253, 0.7853, [0.159, 0.857]);
+    check(square, 0.6364, 0.6364, [0.868, 0.868]);
+    let lifted = r#""deadzone_shape" "1" "deadzone_outer_radius" "32767" "anti_deadzone" "10000""#;
+    check(lifted, 0.0, 0.01, [0.0, 0.086]);
+    check(lifted, 0.0, 0.5, [0.0, 0.540]);
+    check(r#""deadzone_shape" "0" "deadzone_outer_radius" "32767" "anti_deadzone" "10000""#, 0.3536, 0.3536, [0.405, 0.405]);
+    let buffered = r#""deadzone_shape" "1" "deadzone_outer_radius" "29000" "anti_deadzone" "10000" "anti_deadzone_buffer" "4000""#;
+    check(buffered, 0.0, 0.11, [0.0, 0.0]);
+    check(buffered, 0.0, 0.13, [0.0, 0.233]);
+    // A circle's curve runs along the radius.
+    let curved = r#""deadzone_shape" "1" "deadzone_outer_radius" "29000" "anti_deadzone" "10000" "curve_exponent" "1""#;
+    check(curved, 0.1913, 0.4619, [0.357, 0.873]);
 }
 
 #[test]

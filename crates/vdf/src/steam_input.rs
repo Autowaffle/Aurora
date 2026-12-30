@@ -186,7 +186,7 @@ enum Shape {
     /// Each axis on its own.
     Cross,
     Circle,
-    /// Cross inside, and the round stick stretched to a square outside.
+    /// Cross, with the round stick stretched towards a square.
     Square,
 }
 
@@ -253,6 +253,21 @@ fn curve(value: f32, bend: f32) -> f32 {
     value / (value + bend * (1.0 - value))
 }
 
+/// Where a stick sent on as a stick is at its edge with the controller's own
+/// deadzone. Measured on one controller: 0.86 on one stick, 0.87 on the other.
+const PREFERENCE_OUTER: f32 = 0.865;
+
+/// How far a square deadzone stretches an axis, by the angle between that axis
+/// and where the stick points. Measured every 22.5 degrees, straight lines between.
+const SQUARE_STRETCH: [f32; 5] = [1.0, 1.01, std::f32::consts::SQRT_2, 1.27, 1.27];
+
+fn square_stretch(along: f32, across: f32) -> f32 {
+    let step = across.abs().atan2(along.abs()).to_degrees() / 22.5;
+    let at = (step as usize).min(SQUARE_STRETCH.len() - 2);
+    let part = (step - at as f32).clamp(0.0, 1.0);
+    SQUARE_STRETCH[at] + (SQUARE_STRETCH[at + 1] - SQUARE_STRETCH[at]) * part
+}
+
 /// Stretch `inner..outer` to `0..1`.
 fn remap(value: f32, inner: f32, outer: f32) -> f32 {
     if value <= inner { 0.0 } else { ((value - inner) / (outer - inner).max(0.001)).min(1.0) }
@@ -317,33 +332,47 @@ impl Response {
         Self { source: DeadzoneSource::Custom, inner: TRIGGER_INNER, outer: TRIGGER_OUTER, ..response }
     }
 
-    pub fn stick(&self, [x, y]: [f32; 2], preference: f32) -> [f32; 2] {
+    pub fn stick(&self, v: [f32; 2], preference: f32) -> [f32; 2] {
+        self.shaped(v, self.radii(preference))
+    }
+
+    /// The same for a stick that stays a stick, which is at its edge a little
+    /// early where the deadzone is the controller's own.
+    pub fn joystick(&self, v: [f32; 2], preference: f32) -> [f32; 2] {
+        let (inner, outer) = self.radii(preference);
+        let own = self.source == DeadzoneSource::Preference && preference > 0.0;
+        self.shaped(v, (inner, if own { PREFERENCE_OUTER } else { outer }))
+    }
+
+    fn shaped(&self, [x, y]: [f32; 2], (inner, outer): (f32, f32)) -> [f32; 2] {
         let (sin, cos) = self.rotation.sin_cos();
         let v = [x * cos + y * sin, y * cos - x * sin];
-        let (inner, outer) = self.radii(preference);
         let shape = if self.source == DeadzoneSource::Custom { self.shape } else { Shape::Circle };
-        // The curve comes first: along the radius where the player asked for that, else per axis.
         let radial = |v: [f32; 2], length: &dyn Fn(f32) -> f32| {
             let distance = v[0].hypot(v[1]);
             let length = if distance > 0.0 { length(distance) } else { 0.0 };
             if length == 0.0 { [0.0; 2] } else { v.map(|a| a / distance * length) }
         };
-        let v = if self.circular { radial(v, &|d| curve(d, self.bend)) } else { v.map(|a| curve(a.abs(), self.bend).copysign(a)) };
+        let pointed = v;
+        // Anti-deadzone comes before everything else, in the deadzone's own shape,
+        // once the stick is further out than the buffer.
+        let lift = |a: f32| self.anti_deadzone + a.min(1.0) * (1.0 - self.anti_deadzone);
+        let v = if self.anti_deadzone > 0.0 && v[0].hypot(v[1]) > self.anti_deadzone_buffer {
+            if shape == Shape::Circle { radial(v, &lift) } else { v.map(|a| if a == 0.0 { a } else { lift(a.abs()).copysign(a) }) }
+        } else {
+            v
+        };
+        // Then the curve: along the radius where the player asked for that or the
+        // deadzone is a circle, else per axis.
+        let round = self.circular || shape == Shape::Circle && self.source != DeadzoneSource::Off;
+        let v = if round { radial(v, &|d| curve(d, self.bend)) } else { v.map(|a| curve(a.abs(), self.bend).copysign(a)) };
         let mut v = if shape == Shape::Circle {
             radial(v, &|d| remap(d, inner, outer))
         } else {
             v.map(|a| remap(a.abs(), inner, outer).copysign(a))
         };
         if shape == Shape::Square {
-            let (distance, longest) = (v[0].hypot(v[1]), v[0].abs().max(v[1].abs()));
-            if longest > 0.0 {
-                v = v.map(|a| (a * distance / longest).clamp(-1.0, 1.0));
-            }
-        }
-        let distance = v[0].hypot(v[1]);
-        if self.anti_deadzone > 0.0 && distance > self.anti_deadzone_buffer {
-            let lifted = self.anti_deadzone + distance.min(1.0) * (1.0 - self.anti_deadzone);
-            v = v.map(|a| a / distance * lifted);
+            v = [0, 1].map(|i| (v[i] * square_stretch(pointed[i], pointed[1 - i])).clamp(-1.0, 1.0));
         }
         std::array::from_fn(|i| {
             let out = if self.axes[i] { (v[i] * self.scale[i]).clamp(-1.0, 1.0) } else { 0.0 };
@@ -2810,7 +2839,7 @@ impl Engine {
                         let motion = self.motions.entry(source).or_default();
                         v = motion.centred(&view.settings, pad.touch_on(source).is_some_and(|t| t.down).then_some(v));
                     }
-                    push(side, response.stick(v, preference));
+                    push(side, if source.is_stick() { response.joystick(v, preference) } else { response.stick(v, preference) });
                 }
                 Analog::StickMouse(response, speed, power) => {
                     let [x, y] = response.stick(vector(), preference);
