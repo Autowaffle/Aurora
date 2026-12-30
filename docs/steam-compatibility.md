@@ -302,9 +302,10 @@ Detection (`launch::anti_cheat`), safe side when unsure:
   "anticheat" in it;
 - an install folder that can't be read.
 
-Water finds the official Steam client on the PATH or in the Steam folder.
-It starts Steam in the background if needed, waits for sign-in, and then
-requests the game with `-applaunch`. Steam manages its own account selection.
+Water finds Steam on the PATH or in the Steam folder. If Steam is closed,
+Water starts it with `-silent -applaunch <appid>` so the launch request survives
+startup. If Steam is already open, Water waits for sign-in before requesting the
+game. Water ignores setup processes marked `Install=1` while waiting for the game.
 
 ## Testing
 
