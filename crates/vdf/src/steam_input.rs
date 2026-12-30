@@ -32,6 +32,13 @@ const DIRECTION_DEADZONE: f32 = 0.37;
 const DIRECTION_SLACK: f32 = 0.04;
 /// Mouse speed of a fully deflected stick at 100% sensitivity, in pixels per second.
 const STICK_MOUSE_SPEED: f32 = 1500.0;
+/// The same in a Steam layout: with no sensitivity named (measured), and for
+/// each unit of one (from a single reading, at 200).
+const LAYOUT_MOUSE_SPEED: f32 = 4500.0;
+const MOUSE_SPEED_PER_SENSITIVITY: f32 = 16.4;
+/// Unless a layout names a curve, its stick moves the mouse by the deflection
+/// raised to this. Measured.
+const LAYOUT_MOUSE_POWER: f32 = 1.5;
 /// Pixels per radian of controller rotation at 100% sensitivity.
 const GYRO_MOUSE_SPEED: f32 = 300.0;
 /// Rotation speed (rad/s) that pushes a gyro-driven stick to its edge.
@@ -58,6 +65,8 @@ const SCREEN_ASPECT: f32 = 16.0 / 9.0;
 /// Measured. The size is Steam's default.
 const REGION_RADIUS: f32 = 1.275;
 const REGION_SIZE: f32 = 80.0;
+/// Between a camera reset's look down and its way back. Measured.
+const CAMERA_PAUSE: Duration = Duration::from_millis(30);
 /// The longest a camera command may take, whatever a layout says.
 const LONGEST_TURN: Duration = Duration::from_secs(5);
 /// How much trigger dampening takes off where the layout names no amount, in percent.
@@ -189,6 +198,8 @@ pub struct Response {
     inner: f32,
     outer: f32,
     bend: f32,
+    /// What a trigger's travel is raised to.
+    power: f32,
     /// The curve follows the distance from the centre instead of each axis.
     circular: bool,
     anti_deadzone: f32,
@@ -217,7 +228,25 @@ fn curve_bend(settings: &Settings) -> f32 {
     }
 }
 
-/// Steam's response curve. Despite the setting's name it is no power curve,
+/// Triggers follow other curves than sticks: the travel raised to a power, for
+/// Linear, Aggressive, Relaxed, Wide and Extra Wide. Measured.
+const TRIGGER_CURVES: [f32; 5] = [1.0, 0.35, 1.5, 2.0, 3.0];
+/// The part of that left unused at each end where a layout names no deadzone. Measured.
+const TRIGGER_INNER: f32 = 0.04;
+const TRIGGER_OUTER: f32 = 0.97;
+
+fn trigger_power(settings: &Settings) -> f32 {
+    match settings.number("curve_exponent") {
+        // Custom: the number in thousandths, as measured at 150 and 290.
+        Some(n) if n == CUSTOM_CURVE as f32 => settings
+            .number("custom_curve_exponent")
+            .map_or(1.0, |v| v.clamp(1.0, 2000.0) / 1000.0),
+        Some(n) if n >= 0.0 => TRIGGER_CURVES.get(n as usize).copied().unwrap_or(1.0),
+        _ => 1.0,
+    }
+}
+
+/// Steam's response curve for sticks. Despite the setting's name it is no power curve,
 /// and it applies to the controller's own value, before the deadzones.
 fn curve(value: f32, bend: f32) -> f32 {
     let value = value.clamp(0.0, 1.0);
@@ -259,6 +288,7 @@ impl Response {
             inner: radius("deadzone_inner_radius", radius("deadzone", 0.0)),
             outer: radius("deadzone_outer_radius", 1.0),
             bend: curve_bend(settings),
+            power: trigger_power(settings),
             circular: settings.number("acceleration_axis_style") == Some(1.0),
             anti_deadzone: radius("anti_deadzone", 0.0),
             anti_deadzone_buffer: radius("anti_deadzone_buffer", 0.0),
@@ -275,6 +305,16 @@ impl Response {
             DeadzoneSource::Preference => (preference, 1.0),
             DeadzoneSource::Custom => (self.inner, self.outer.max(self.inner)),
         }
+    }
+
+    /// A trigger's response: a layout that says nothing about deadzones still
+    /// has a little at both ends.
+    fn for_trigger(settings: &Settings) -> Self {
+        let response = Self::from_settings(settings);
+        if settings.0.iter().any(|(k, _)| k.starts_with("deadzone")) {
+            return response;
+        }
+        Self { source: DeadzoneSource::Custom, inner: TRIGGER_INNER, outer: TRIGGER_OUTER, ..response }
     }
 
     pub fn stick(&self, [x, y]: [f32; 2], preference: f32) -> [f32; 2] {
@@ -313,7 +353,7 @@ impl Response {
 
     pub fn trigger(&self, value: f32, preference: f32) -> f32 {
         let (inner, outer) = self.radii(preference);
-        remap(curve(value, self.bend), inner, outer)
+        remap(value.clamp(0.0, 1.0).powf(self.power), inner, outer)
     }
 
     /// The stick response of a Steam group, for readers that only want the analog part.
@@ -614,7 +654,7 @@ enum Action {
     /// Move the mouse by a number of pixels.
     MoveBy([f32; 2]),
     /// Look all the way up or down by `dip` degrees, wait, then come back by `level`.
-    CameraReset { dip: f32, wait: Duration, level: f32 },
+    CameraReset { dip: f32, level: f32 },
     /// Turn the camera by so many degrees over a time.
     Spin { degrees: f32, time: Duration },
     Light([u8; 3]),
@@ -792,7 +832,8 @@ enum Analog {
     None,
     /// To the left (0) or right (1) stick.
     Stick(Response, usize),
-    StickMouse(Response, f32),
+    /// Pixels a second at full deflection, and what the deflection is raised to.
+    StickMouse(Response, f32, f32),
     Trigger(Response, Option<usize>),
     PadMouse([f32; 2]),
     GyroMouse([f32; 2]),
@@ -871,8 +912,8 @@ const GAMEPAD: &str = r#"
     } }
     "group" { "id" "2" "mode" "joystick_move" "inputs" { "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button JOYSTICK_LEFT" } } } } } }
     "group" { "id" "3" "mode" "joystick_move" "inputs" { "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button JOYSTICK_RIGHT" } } } } } }
-    "group" { "id" "4" "mode" "trigger" "settings" { "deadzone_enable_type" "1" } }
-    "group" { "id" "5" "mode" "trigger" "settings" { "deadzone_enable_type" "1" } }
+    "group" { "id" "4" "mode" "trigger" "settings" { "deadzone_enable_type" "1" "adaptive_threshold" "0" } }
+    "group" { "id" "5" "mode" "trigger" "settings" { "deadzone_enable_type" "1" "adaptive_threshold" "0" } }
     "group" { "id" "6" "mode" "switches" "inputs" {
         "button_escape" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button START" } } } }
         "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button SELECT" } } } }
@@ -1001,8 +1042,8 @@ fn argument_action(name: &str, raw: &str) -> Option<Action> {
             returns: rest.first().is_some_and(|r| *r != 0.0),
         },
         ("mouse_delta", &[x, y, ..]) => Action::MoveBy([x, y]),
-        // In the order Steam's screen describes it: down angle, wait, back angle.
-        ("camera_reset", &[dip, wait, level, ..]) => Action::CameraReset { dip, wait: millis(wait), level },
+        // Down angle, a number that didn't change the pause when measured, back angle.
+        ("camera_reset", &[dip, _, level, ..]) => Action::CameraReset { dip, level },
         // The angle and the time it takes. The order is assumed from Steam's screen.
         ("dots_per_360_calibration_spin", &[degrees, ms, ..]) => Action::Spin { degrees, time: millis(ms) },
         // Red, green, blue, brightness, saturation and which kind of colour.
@@ -1187,7 +1228,7 @@ impl Layout {
             }
             (_, "", Output::MouseMove) if source == Source::Gyro => Some(Analog::GyroMouse([1.0; 2])),
             (_, "", Output::Pad(target @ (Control::LeftStick | Control::RightStick))) => Some(Analog::Stick(response, stick(target))),
-            (_, "", Output::MouseMove) => Some(Analog::StickMouse(response, 1.0)),
+            (_, "", Output::MouseMove) => Some(Analog::StickMouse(response, STICK_MOUSE_SPEED, 1.0)),
             (_, "", _) => Some(Analog::None),
             _ if source.trigger_side().is_some() => {
                 let response = Response { source: DeadzoneSource::Preference, ..response };
@@ -1264,11 +1305,16 @@ impl Layout {
         });
         let response = || Response::from_settings(settings);
         let own_side = usize::from(matches!(source, Source::RightStick | Source::RightPad));
+        let mouse = || {
+            let speed = settings.number("sensitivity")
+                .map_or(LAYOUT_MOUSE_SPEED, |v| v.clamp(0.0, 2000.0) * MOUSE_SPEED_PER_SENSITIVITY);
+            let power = if settings.number("curve_exponent").is_some() { 1.0 } else { LAYOUT_MOUSE_POWER };
+            Analog::StickMouse(response(), speed, power)
+        };
         match mode {
             "trigger" => match source.trigger_side() {
                 Some(side) => Analog::Trigger(
-                    if settings.0.iter().any(|(k, _)| k.starts_with("deadzone")) { response() }
-                    else { Response { source: DeadzoneSource::Off, ..response() } },
+                    Response::for_trigger(settings),
                     match settings.number("output_trigger") {
                         Some(1.0) => Some(0),
                         Some(2.0) => Some(1),
@@ -1291,13 +1337,13 @@ impl Layout {
                 let side = output.map_or(default, |side| usize::from(side == 1));
                 match output {
                     Some(2 | 3) if source.is_pad() => Analog::PadMouse(speed),
-                    Some(2 | 3) => Analog::StickMouse(response, sensitivity),
+                    Some(2 | 3) => mouse(),
                     _ if source.is_pad() && mode != "joystick_move" => Analog::PadStick(response, side),
                     _ => Analog::Stick(response, side),
                 }
             }
             "joystick_mouse" | "absolute_mouse" | "relative_mouse" if source.is_stick() || source == Source::Dpad => {
-                Analog::StickMouse(response(), sensitivity)
+                mouse()
             }
             "absolute_mouse" | "relative_mouse" if source.is_pad() => Analog::PadMouse(speed),
             "absolute_mouse" | "relative_mouse" | "gyro_to_mouse" if source == Source::Gyro => Analog::GyroMouse(speed),
@@ -1318,11 +1364,13 @@ impl Analog {
 
 /// How long after the soft pull point a pull has to reach the end to count as
 /// the full pull alone, for hip fire aggressive, normal, relaxed and
-/// exclusive. The first three are measured; exclusive is taken to be as normal.
+/// exclusive. Measured.
 const HIP_FIRE: [Duration; 4] =
-    [Duration::from_millis(43), Duration::from_millis(76), Duration::from_millis(106), Duration::from_millis(76)];
-/// How far a hair trigger has to turn around. An estimate until measured.
-const HAIR_TRAVEL: f32 = 0.05;
+    [Duration::from_millis(43), Duration::from_millis(76), Duration::from_millis(106), Duration::from_millis(65)];
+/// How far a trigger has to turn around to let go or press again, as a hair
+/// trigger and where the layout names no style. Measured.
+const HAIR_TRAVEL: f32 = 0.13;
+const UNNAMED_TRAVEL: f32 = 0.05;
 /// Where a soft press fires when the layout doesn't say. Measured.
 const SOFT_PRESS_THRESHOLD: f32 = 0.1;
 
@@ -1331,17 +1379,23 @@ const SOFT_PRESS_THRESHOLD: f32 = 0.1;
 enum TriggerStyle {
     #[default]
     Simple,
-    Hair,
+    Hair { travel: f32 },
     HipFire { window: Duration, exclusive: bool },
 }
 
 impl TriggerStyle {
     fn from_number(style: Option<f32>) -> Self {
         match style.map(|v| v as i32) {
-            Some(1) => Self::Hair,
+            Some(1) => Self::Hair { travel: HAIR_TRAVEL },
             Some(n @ 2..=5) => Self::HipFire { window: HIP_FIRE[(n - 2) as usize], exclusive: n == 5 },
             _ => Self::Simple,
         }
+    }
+
+    /// A trigger source's own style. Unnamed, Steam still lets go as the
+    /// pull is eased, only sooner than the hair trigger does.
+    fn of_trigger(style: Option<f32>) -> Self {
+        style.map_or(Self::Hair { travel: UNNAMED_TRAVEL }, |style| Self::from_number(Some(style)))
     }
 }
 
@@ -1372,11 +1426,11 @@ impl Pull {
         let past = value >= if held { release } else { threshold }.max(0.01);
         match style {
             TriggerStyle::Simple => self.soft = past,
-            TriggerStyle::Hair => match self.turn {
+            TriggerStyle::Hair { travel } => match self.turn {
                 _ if !past => (self.soft, self.turn) = (false, None),
                 None => (self.soft, self.turn) = (true, Some(value)),
-                Some(turn) if self.soft && value <= turn - HAIR_TRAVEL => (self.soft, self.turn) = (false, Some(value)),
-                Some(turn) if !self.soft && value >= turn + HAIR_TRAVEL => (self.soft, self.turn) = (true, Some(value)),
+                Some(turn) if self.soft && value <= turn - travel => (self.soft, self.turn) = (false, Some(value)),
+                Some(turn) if !self.soft && value >= turn + travel => (self.soft, self.turn) = (true, Some(value)),
                 Some(turn) => self.turn = Some(if self.soft { turn.max(value) } else { turn.min(value) }),
             },
             TriggerStyle::HipFire { window, exclusive } => {
@@ -1676,13 +1730,15 @@ enum Fire {
 }
 
 impl Fire {
-    /// Steam's numbers, taken to count in the order its settings list the
-    /// choices. Neither that nor the default is confirmed yet.
-    fn of(settings: &Settings) -> Self {
+    /// Steam's numbers count in the order its settings list the choices. Click
+    /// release, and release as the default of a stick's radial menu, are
+    /// measured; the rest follows from that order.
+    fn of(settings: &Settings, stick_radial: bool) -> Self {
         match settings.number("touchmenu_button_fire_type").map(|v| v as i32) {
             Some(1) => Self::ClickRelease,
             Some(2) => Self::TouchRelease,
             Some(3) => Self::Always,
+            None if stick_radial => Self::TouchRelease,
             _ => Self::Click,
         }
     }
@@ -1752,7 +1808,7 @@ impl MenuState {
         if touched || click || self.selected != last {
             self.used = Some(now);
         }
-        let fire = Fire::of(settings);
+        let fire = Fire::of(settings, view.mode == "radial_menu" && !source.is_pad());
         let was_clicked = self.clicked;
         self.clicked = if click { self.clicked.or(self.selected.or(last)) } else { None };
         let tapped = match fire {
@@ -2185,7 +2241,7 @@ impl Motion {
 }
 
 /// What "trigger dampening" leaves of a source's movement just now.
-fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadInput) -> f32 {
+fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadInput, unnamed: f32) -> f32 {
     // Off, right, left or both on the soft pull; then the same on soft or full.
     let Some(kind @ 1..=6) = settings.number("mouse_dampening_trigger").map(|v| v as i32) else { return 1.0 };
     let pulled = |side: usize| {
@@ -2203,7 +2259,7 @@ fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadI
     if !sides.iter().any(|&side| pulled(side)) {
         return 1.0;
     }
-    1.0 - (settings.number("mouse_trigger_clamp_amount").unwrap_or(DAMPENING_AMOUNT) / 100.0).clamp(0.0, 1.0)
+    1.0 - (settings.number("mouse_trigger_clamp_amount").unwrap_or(unnamed) / 100.0).clamp(0.0, 1.0)
 }
 
 /// Camera movement a command still owes, spread over its time.
@@ -2358,8 +2414,8 @@ impl Engine {
             let view = self.view.entry(source).or_insert_with(blank);
             // Keep the layout's own response when only the destination changes.
             view.analog = match (analog, view.analog) {
-                (Analog::Stick(_, to), Analog::Stick(response, _) | Analog::StickMouse(response, _)) => Analog::Stick(response, to),
-                (Analog::StickMouse(_, speed), Analog::Stick(response, _)) => Analog::StickMouse(response, speed),
+                (Analog::Stick(_, to), Analog::Stick(response, _) | Analog::StickMouse(response, ..)) => Analog::Stick(response, to),
+                (Analog::StickMouse(_, speed, power), Analog::Stick(response, _)) => Analog::StickMouse(response, speed, power),
                 (Analog::Trigger(_, to), Analog::Trigger(response, _)) => Analog::Trigger(response, to),
                 (analog, _) => analog,
             };
@@ -2427,9 +2483,10 @@ impl Engine {
                     out.motion[0] += x;
                     out.motion[1] += y;
                 },
-                &Action::CameraReset { dip, wait, level } => if fired {
-                    turns.push(Turn::new(now, Duration::ZERO, [0.0, -dip * dots]));
-                    turns.push(Turn::new(now + wait, Duration::ZERO, [0.0, level * dots]));
+                &Action::CameraReset { dip, level } => if fired {
+                    // Down the screen is positive.
+                    turns.push(Turn::new(now, Duration::ZERO, [0.0, dip * dots]));
+                    turns.push(Turn::new(now + CAMERA_PAUSE, Duration::ZERO, [0.0, -level * dots]));
                 },
                 &Action::Spin { degrees, time } => if fired {
                     turns.push(Turn::new(now, time, [degrees * dots, 0.0]));
@@ -2577,7 +2634,7 @@ impl Engine {
             let source = [Source::LeftTrigger, Source::RightTrigger][side];
             let (style, threshold) = self.view.get(&source).map_or((TriggerStyle::Simple, TRIGGER_SOFT_PULL), |view| {
                 let radius = view.settings.number("edge_binding_radius").map_or(TRIGGER_SOFT_PULL, |v| v / FULL_SCALE);
-                (TriggerStyle::from_number(view.settings.number("adaptive_threshold")), radius)
+                (TriggerStyle::of_trigger(view.settings.number("adaptive_threshold")), radius)
             });
             self.pulls[side].step(style, pad.triggers[side], threshold, now)
         });
@@ -2661,7 +2718,9 @@ impl Engine {
                 }
                 v
             };
-            let damp = dampening(&self.view, &view.settings, pad);
+            // Measured: a stick as mouse isn't slowed where no amount is named.
+            let unnamed = if matches!(view.analog, Analog::StickMouse(..)) { 0.0 } else { DAMPENING_AMOUNT };
+            let damp = dampening(&self.view, &view.settings, pad, unnamed);
             let mut push = |side: usize, v: [f32; 2]| (0..2).for_each(|i| sticks[side][i] += v[i] * damp);
             // Mouse movement from this source.
             let mut moved = [0.0f32; 2];
@@ -2675,9 +2734,11 @@ impl Engine {
                     }
                     push(side, response.stick(v, preference));
                 }
-                Analog::StickMouse(response, sensitivity) => {
+                Analog::StickMouse(response, speed, power) => {
                     let [x, y] = response.stick(vector(), preference);
-                    moved = [x * STICK_MOUSE_SPEED * sensitivity * seconds, -y * STICK_MOUSE_SPEED * sensitivity * seconds];
+                    let distance = x.hypot(y);
+                    let share = if distance > 0.0 { distance.min(1.0).powf(power - 1.0) } else { 0.0 };
+                    moved = [x * share * speed * seconds, -y * share * speed * seconds];
                 }
                 Analog::Trigger(response, target) => {
                     if let (Some(side), Some(target)) = (source.trigger_side(), target) {
