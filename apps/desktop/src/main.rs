@@ -9,6 +9,7 @@ mod image_cache;
 mod sized_images;
 mod ingame;
 mod launch_popup;
+mod layout_fields;
 mod links;
 mod local_art;
 mod login;

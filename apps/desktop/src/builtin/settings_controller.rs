@@ -2,9 +2,13 @@
 //! calibration & deadzones, global Steam Input family toggles, and per-game
 //! Steam Input bindings inspector/selector.
 
+mod analog;
+mod buttons;
+mod sets;
+
 use super::settings::switch;
 use client::{
-    BindingChoice, BindingOrigin, BuiltInTemplate, Command, CommunityCursor, CommunityLayout, ConnectionKind, Control,
+    BindingChoice, BindingOrigin, BuiltInTemplate, Command, CommunityCursor, CommunityLayout, ConnectionKind,
     ControllerFamily, ControllerSettings, DetectedController, InputConfigReport, LayoutDocument, LayoutRequest, Output,
     PadCalibration, TemplateChoice,
 };
@@ -47,8 +51,20 @@ pub struct ControllerPage {
     editor_app: Option<AppId>,
     editor_doc: Option<LayoutDocument>,
     editor_title: String,
-    editor_selected: Option<Control>,
+    editor_selection: buttons::Selection,
     editor_dirty: bool,
+    /// The layout the editor was filled from, to notice when another takes its place.
+    editor_base: Option<LayoutDocument>,
+    editor_part: EditorPart,
+    editor_set: usize,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum EditorPart {
+    #[default]
+    Sticks,
+    Triggers,
+    Buttons,
 }
 
 impl ControllerPage {
@@ -853,11 +869,11 @@ impl ControllerPage {
     }
 
     fn load_editor_from_active(&mut self, app_id: AppId, report: &InputConfigReport) {
+        self.editor_base = report.document.clone();
         let doc = report.document.clone().unwrap_or_else(LayoutDocument::automatic);
         self.editor_title = doc.title().unwrap_or("Custom Layout").to_string();
         self.editor_doc = Some(doc);
         self.editor_app = Some(app_id);
-        self.editor_selected.get_or_insert(Control::A);
         self.editor_dirty = false;
     }
 
@@ -869,21 +885,45 @@ impl ControllerPage {
         app_id: AppId,
         install_dir: &PathBuf,
     ) {
-        if self.editor_app != Some(app_id) || self.editor_doc.is_none() {
+        // The full report, with downloaded layouts, arrives after the first one.
+        let replaced = !self.editor_dirty && self.report.as_ref().is_some_and(|r| r.document != self.editor_base);
+        if self.editor_app != Some(app_id) && self.editor_dirty {
+            self.editor_dirty = false;
+            self.editor_doc = None;
+            ctx.toast(t!("The other game's unsaved layout changes were dropped."));
+        }
+        if self.editor_app != Some(app_id) || self.editor_doc.is_none() || replaced {
             if let Some(report) = self.report.clone() {
                 self.load_editor_from_active(app_id, &report);
             } else {
                 self.editor_doc = Some(LayoutDocument::automatic());
                 self.editor_title = "Custom Layout".into();
                 self.editor_app = Some(app_id);
-                self.editor_selected = Some(Control::A);
                 self.editor_dirty = false;
             }
         }
+        let preferred = self.preferred_deadzones();
 
         let account = (ctx.state.steam_id & 0xFFFF_FFFF) as u32;
         editor_workspace_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // What is open, with Save in reach while there is something to save.
+            let mut save = false;
+            let source = self.report.as_ref().map_or("", |r| r.active_source.as_str());
+            let showing = crate::layout_fields::showing(&client::app_binding(app_id), source);
+            if showing.is_some() || self.editor_dirty {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if let Some(showing) = showing {
+                        ui.label(w::text_medium(showing, 13.0, t.text));
+                    }
+                    if self.editor_dirty {
+                        save |= w::button(ui, t, Some(icons::CONTROLLER), t!("Save & Apply"), w::Kind::Primary, w::Size::Sm).clicked();
+                        w::pill(ui, t!("Unsaved changes"), t.away, t.away.gamma_multiply(0.14));
+                    }
+                });
+                ui.add_space(8.0);
+            }
             // Start-from template strip
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -919,213 +959,53 @@ impl ControllerPage {
                     self.editor_dirty = true;
                 }
             });
-            ui.add_space(12.0);
-
             let Some(mut doc) = self.editor_doc.clone() else { return };
-            let legacy = doc.legacy_map();
-            let native_actions = doc.native_actions();
-            let selected = self.editor_selected.unwrap_or(Control::A);
-
-            ui.columns(2, |cols| {
-                // Left pane: all physical controller inputs at full height (no nested scroll)
-                editor_section_card(t).show(&mut cols[0], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(w::caption_text(t, t!("SELECT A CONTROL TO REMAP")));
-                    ui.add_space(8.0);
-                    let groups: &[(&str, &[Control])] = &[
-                        (t!("Face buttons"), &[Control::A, Control::B, Control::X, Control::Y]),
-                        (t!("Bumpers & Triggers"), &[Control::LB, Control::RB, Control::LT, Control::RT]),
-                        (
-                            t!("D-pad & Menu"),
-                            &[Control::Up, Control::Down, Control::Left, Control::Right, Control::Start, Control::Back],
-                        ),
-                        (
-                            t!("Left stick"),
-                            &[
-                                Control::LeftStick,
-                                Control::L3,
-                                Control::LeftStickUp,
-                                Control::LeftStickDown,
-                                Control::LeftStickLeft,
-                                Control::LeftStickRight,
-                            ],
-                        ),
-                        (
-                            t!("Right stick"),
-                            &[
-                                Control::RightStick,
-                                Control::R3,
-                                Control::RightStickUp,
-                                Control::RightStickDown,
-                                Control::RightStickLeft,
-                                Control::RightStickRight,
-                            ],
-                        ),
-                        (t!("Back paddles & Gyro"), &[Control::L4, Control::R4, Control::L5, Control::R5, Control::Gyro]),
-                    ];
-                    for (idx, (heading, ctrls)) in groups.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(8.0);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                use vdf::steam_input::editor;
+                ui.label(w::text_medium(t!("Vibration:"), 13.0, t.text));
+                let choices = [(None, t!("Default")), (Some(true), t!("On")), (Some(false), t!("Off"))];
+                let current = editor::rumble(&doc);
+                let shown = choices.iter().find(|(v, _)| *v == current).map_or("", |(_, name)| *name);
+                egui::ComboBox::from_id_salt("ctrl-editor-rumble").selected_text(shown).width(150.0).show_ui(ui, |ui| {
+                    for (value, name) in choices {
+                        if ui.selectable_label(value == current, name).clicked() && value != current {
+                            editor::set_rumble(&mut doc, value);
+                            self.editor_dirty = true;
                         }
-                        ui.label(w::text_semibold(*heading, 12.0, t.text_dim));
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for &c in *ctrls {
-                                let is_sel = selected == c;
-                                let mapped = legacy.0.get(&c).and_then(|v| v.first()).map(Output::display_label);
-                                if editor_control_tile(ui, t, c.name(), mapped.as_deref(), is_sel).clicked() {
-                                    self.editor_selected = Some(c);
-                                }
-                            }
-                        });
-                    }
-                });
-
-                // Right pane: output target picker for the selected control (full height, no nested scroll)
-                editor_section_card(t).show(&mut cols[1], |ui| {
-                    ui.set_width(ui.available_width());
-                    let current_out = legacy
-                        .0
-                        .get(&selected)
-                        .and_then(|v| v.first())
-                        .cloned()
-                        .unwrap_or_else(|| default_output_for(selected));
-                    let has_override = legacy.0.contains_key(&selected);
-
-                    ui.label(w::caption_text(t, t!("REMAP TARGET")));
-                    ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(w::active_fill(t))
-                        .stroke(Stroke::new(1.0, t.accent.gamma_multiply(0.55)))
-                        .corner_radius(t.corner_small())
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(w::text_bold(
-                                t!("{control} → {target}", control = selected.name(), target = current_out.display_label()),
-                                14.5,
-                                t.text,
-                            ));
-                        });
-                    ui.add_space(8.0);
-
-                    let mut chosen_out: Option<Output> = None;
-                    let mut clear_override = false;
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        if editor_action_button(
-                            ui,
-                            t,
-                            None,
-                            t!("Unassigned"),
-                            current_out == Output::Unassigned && has_override,
-                        )
-                        .clicked()
-                        {
-                            chosen_out = Some(Output::Unassigned);
-                        }
-                        if editor_action_button(ui, t, Some(icons::RESTORE), t!("Default"), !has_override).clicked() {
-                            clear_override = true;
-                        }
-                    });
-                    ui.add_space(10.0);
-
-                    if selected.vector() {
-                        ui.label(w::text_semibold(t!("Analog / Pointer output"), 12.0, t.text_dim));
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for out in [Output::Pad(Control::LeftStick), Output::Pad(Control::RightStick), Output::MouseMove] {
-                                if editor_keycap(ui, t, &out.display_label(), current_out == out, 88.0).clicked() {
-                                    chosen_out = Some(out);
-                                }
-                            }
-                        });
-                    } else {
-                        ui.label(w::text_semibold(t!("Gamepad button / trigger"), 12.0, t.text_dim));
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for &c in Control::ALL.iter().filter(|c| c.pad_output() && !c.vector()) {
-                                let out = Output::Pad(c);
-                                if editor_keycap(ui, t, c.name(), current_out == out, 42.0).clicked() {
-                                    chosen_out = Some(out);
-                                }
-                            }
-                        });
-                        ui.add_space(10.0);
-
-                        ui.label(w::text_semibold(t!("Mouse"), 12.0, t.text_dim));
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for out in [
-                                Output::MouseButton(1),
-                                Output::MouseButton(2),
-                                Output::MouseButton(3),
-                                Output::MouseButton(4),
-                                Output::MouseButton(5),
-                                Output::Wheel(1),
-                                Output::Wheel(-1),
-                            ] {
-                                if editor_keycap(ui, t, &out.display_label(), current_out == out, 64.0).clicked() {
-                                    chosen_out = Some(out);
-                                }
-                            }
-                        });
-                        ui.add_space(10.0);
-
-                        ui.label(w::text_semibold(t!("Keyboard"), 12.0, t.text_dim));
-                        ui.add_space(4.0);
-                        for (sub, keys) in [
-                            (t!("Letters"), EDITOR_KEYS_LETTERS),
-                            (t!("Modifiers & Navigation"), EDITOR_KEYS_MODIFIERS),
-                            (t!("Numbers"), EDITOR_KEYS_NUMBERS),
-                            (t!("Function keys"), EDITOR_KEYS_FUNCTION),
-                        ] {
-                            ui.label(w::text(sub, 11.0, t.text_faint));
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                                for &vk in keys {
-                                    let out = Output::Key(vk);
-                                    if editor_keycap(ui, t, &client::controller_key_name(vk), current_out == out, 36.0)
-                                        .clicked()
-                                    {
-                                        chosen_out = Some(out);
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                        }
-
-                        if !native_actions.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(w::text_semibold(t!("Game actions"), 12.0, t.text_dim));
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                for (set, act) in native_actions.iter().take(32) {
-                                    let out = Output::Native(set.clone(), act.clone());
-                                    if editor_keycap(ui, t, &format!("{set} · {act}"), current_out == out, 64.0).clicked() {
-                                        chosen_out = Some(out);
-                                    }
-                                }
-                            });
-                        }
-                    }
-
-                    if clear_override {
-                        doc.clear_binding(selected);
-                        self.editor_dirty = true;
-                    } else if let Some(out) = chosen_out {
-                        doc.set_binding(selected, &out);
-                        self.editor_dirty = true;
                     }
                 });
             });
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (part, label) in [
+                    (EditorPart::Sticks, t!("Sticks")),
+                    (EditorPart::Triggers, t!("Triggers")),
+                    (EditorPart::Buttons, t!("Buttons")),
+                ] {
+                    if editor_action_button(ui, t, None, label, self.editor_part == part).clicked() {
+                        self.editor_part = part;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
+            let mut view = vdf::steam_input::editor::editable(&doc);
+            let before = view.clone();
+            sets::show(ui, t, &mut view, &mut self.editor_set);
+            ui.add_space(8.0);
+            if self.editor_part == EditorPart::Buttons {
+                let base = vdf::steam_input::editor::editable(&self.editor_base.clone().unwrap_or_else(LayoutDocument::automatic));
+                buttons::show(ui, t, &mut view, self.editor_set, &base, &mut self.editor_selection);
+            } else {
+                let sticks = self.editor_part == EditorPart::Sticks;
+                analog::show(ui, t, &mut view, self.editor_set, sticks, preferred);
+            }
+            if view != before {
+                doc = view;
+                self.editor_dirty = true;
+            }
 
             doc.set_title(&self.editor_title);
             self.editor_doc = Some(doc.clone());
@@ -1133,7 +1013,8 @@ impl ControllerPage {
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if w::button(ui, t, Some(icons::CONTROLLER), t!("Save & Apply"), w::Kind::Primary, w::Size::Sm).clicked() {
+                save |= w::button(ui, t, Some(icons::CONTROLLER), t!("Save & Apply"), w::Kind::Primary, w::Size::Sm).clicked();
+                if save {
                     match client::save_custom_layout(account, app_id, &doc) {
                         Ok(choice) => {
                             self.editor_dirty = false;
@@ -1145,6 +1026,14 @@ impl ControllerPage {
                             ctx.toast(t!("Could not save layout: {err}", err = err));
                         }
                     }
+                }
+                if client::app_binding(app_id) != BindingChoice::Auto
+                    && w::button(ui, t, Some(icons::RESTORE), t!("Reset"), w::Kind::Ghost, w::Size::Sm).clicked()
+                {
+                    client::set_app_binding(app_id, BindingChoice::Auto);
+                    self.editor_dirty = false;
+                    self.editor_doc = None;
+                    self.inspect_now(ctx, app_id, install_dir, &BindingChoice::Auto);
                 }
                 if editor_action_button(ui, t, Some(icons::FOLDER), t!("Export .vdf…"), false).clicked() {
                     if let Some(path) = rfd::FileDialog::new()
@@ -1162,7 +1051,22 @@ impl ControllerPage {
                     w::pill(ui, t!("Unsaved changes"), t.away, t.away.gamma_multiply(0.14));
                 }
             });
+            ui.add_space(4.0);
+            ui.label(w::text(t!("Saving keeps Water's own copy. Steam's files are never changed."), 12.0, t.text_faint));
         });
+    }
+
+    /// What "Controller setting" means here: Steam's calibration where it is
+    /// imported, else Water's own.
+    fn preferred_deadzones(&self) -> analog::Preferred {
+        let cfg = client::controller_settings();
+        let steam = self.steam_status.as_ref().filter(|_| cfg.steam_import)
+            .and_then(|(_, status)| status.first()).map(|(_, s)| s.calibration).unwrap_or_default();
+        analog::Preferred {
+            left: steam.left_deadzone.unwrap_or(cfg.calibration.left_deadzone),
+            right: steam.right_deadzone.unwrap_or(cfg.calibration.right_deadzone),
+            trigger: cfg.calibration.trigger_threshold,
+        }
     }
 
     fn inspect_now(&mut self, ctx: &Ctx, app_id: AppId, install_dir: &PathBuf, choice: &BindingChoice) {
@@ -1331,26 +1235,6 @@ fn controller_status_line(c: &DetectedController) -> String {
     parts.join("  ·  ")
 }
 
-const EDITOR_KEYS_LETTERS: &[u16] = &[
-    b'W' as u16, b'A' as u16, b'S' as u16, b'D' as u16,
-    b'E' as u16, b'R' as u16, b'F' as u16, b'Q' as u16,
-    b'C' as u16, b'V' as u16, b'G' as u16, b'X' as u16,
-    b'Z' as u16, b'T' as u16, b'I' as u16, b'M' as u16,
-];
-
-const EDITOR_KEYS_MODIFIERS: &[u16] = &[
-    0x20, 0x10, 0x11, 0x12, 0x09, 0x0D, 0x1B, 0x08,
-    0x26, 0x28, 0x25, 0x27,
-];
-
-const EDITOR_KEYS_NUMBERS: &[u16] = &[
-    b'1' as u16, b'2' as u16, b'3' as u16, b'4' as u16, b'5' as u16,
-    b'6' as u16, b'7' as u16, b'8' as u16, b'9' as u16, b'0' as u16,
-];
-
-const EDITOR_KEYS_FUNCTION: &[u16] = &[
-    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
-];
 
 fn editor_button_border(t: &Theme) -> egui::Color32 {
     w::mix(t.border, t.text_faint, 0.45)
@@ -1495,13 +1379,6 @@ fn builtin_template_short_label(tmpl: BuiltInTemplate) -> &'static str {
     }
 }
 
-fn default_output_for(c: Control) -> Output {
-    if c.pad_output() {
-        Output::Pad(c)
-    } else {
-        Output::Unassigned
-    }
-}
 
 fn choice_label(choice: &BindingChoice, report: &InputConfigReport) -> String {
     if let Some(opt) = report.available.iter().find(|o| &o.choice == choice) {
