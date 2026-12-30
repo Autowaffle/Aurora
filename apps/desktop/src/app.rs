@@ -290,6 +290,8 @@ pub struct SteamApp {
     resolved_snapshot: Option<themes::ResolvedTheme>,
     synced_revision: u64,
     preferences_revision: Option<u64>,
+    /// The controller layout choices as last written to disk.
+    saved_bindings: std::collections::BTreeMap<model::AppId, client::BindingChoice>,
     applied_fonts_key: Option<String>,
     bg_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
     logo_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
@@ -500,6 +502,7 @@ impl SteamApp {
             resolved_snapshot: initial_snapshot,
             synced_revision: 0,
             preferences_revision: None,
+            saved_bindings: client::app_bindings(),
             applied_fonts_key: Some(format!("{:?}", ui::theme::WeightPreset::Heavy)),
             bg_tex: None,
             logo_tex: None,
@@ -1827,9 +1830,17 @@ impl eframe::App for SteamApp {
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
         self.prefs.ext_data = self.registry.save_all().into_iter().collect();
         eframe::set_value(storage, "prefs", &self.prefs);
+        self.saved_bindings.clone_from(&self.prefs.controller_bindings);
         // eframe restores its own "window" entry even with persist_window
         // off; an old maximized one reopened sign-in full screen. Blank it.
         storage.set_string("window", String::new());
+    }
+
+    /// A saved or picked controller layout is written at once: losing it to a
+    /// crash or a kill would put a game back on another layout without a word.
+    fn auto_save_interval(&self) -> std::time::Duration {
+        let unsaved = self.prefs.controller_bindings != self.saved_bindings;
+        std::time::Duration::from_secs(if unsaved { 0 } else { 30 })
     }
 
     /// Dropping a tokio runtime waits for every blocking task to return: a

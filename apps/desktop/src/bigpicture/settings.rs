@@ -24,9 +24,13 @@ struct StorageEntry {
     used_bytes: u64,
 }
 
+pub(crate) mod layout;
+
 /// What Big Picture's settings remember while open (including cached probes).
 #[derive(Default)]
 pub struct SettingsState {
+    /// The game layout being edited, while that page is open.
+    pub(crate) layout: Option<layout::Editor>,
     section: usize,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
@@ -51,6 +55,11 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
+    /// Put Settings back where it was before a layout was edited.
+    pub(crate) fn leave_layout(&mut self, edit: layout::Editor) {
+        self.section = edit.settings_section;
+    }
+
     /// Open on this section (previews, Quick Access shortcuts).
     pub fn open_at(&mut self, section: usize) {
         self.section = section.min(sections().len().saturating_sub(1));
@@ -1294,6 +1303,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     }
 }
 
+fn row_id(game: Option<model::AppId>, section: usize, key: &str) -> Id {
+    Id::unique(("bp-set-row", game, section, key))
+}
+
 fn nav_id(i: usize) -> Id {
     Id::unique(("bp-set-nav", i))
 }
@@ -1304,10 +1317,22 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let left = f.view.left() + f.pad;
     let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
     let p = ui.painter().clone();
-    p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), f.t.text);
+    // A game's controller layout uses the same frame, with its own tabs and rows.
+    let game = match bp.page() {
+        Page::ControllerLayout(app) => Some(app),
+        _ => None,
+    };
+    if let Some(app) = game {
+        layout::ensure(bp, f, app);
+    }
+    let title = match game {
+        Some(app) => t!("Controller layout: {game}", game = f.app.state.app_name(app).unwrap_or_default()),
+        None => t!("Settings").to_string(),
+    };
+    p.text(pos2(left, top), Align2::LEFT_TOP, title, w::font_bold(38.0 * s), f.t.text);
     let body_top = top + 68.0 * s;
 
-    let list = sections();
+    let list = if game.is_some() { layout::tabs().to_vec() } else { sections() };
     bp.settings.section = bp.settings.section.min(list.len().saturating_sub(1));
     let cur = bp.focus.current;
     let was = bp.settings.last_focus;
@@ -1424,8 +1449,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         pos2(x - 12.0 * s, body_top - 8.0 * s),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
     );
-    let list_rows = rows(bp, f, ui.ctx());
     let section = bp.settings.section;
+    let list_rows = if game.is_some() { layout::rows(bp, section) } else { rows(bp, f, ui.ctx()) };
     let pos = bp.scroller("rows").pos;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
     let row_clip = area.intersect(ui.clip_rect());
@@ -1456,7 +1481,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => key.clone(),
             Row::Info { .. } => unreachable!(),
         };
-        let id = Id::unique(("bp-set-row", section, key_str));
+        let id = row_id(game, section, &key_str);
         first_row.get_or_insert(id);
         let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
         if hit.focused && bp.focus.moved {
