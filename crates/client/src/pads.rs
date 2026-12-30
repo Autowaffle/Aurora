@@ -1636,7 +1636,7 @@ mod platform {
                         }
                         let translation = o.translation.as_mut().expect("made above");
                         let input = PadInput {
-                            buttons: if cal.nintendo_layout { super::shm::swap_nintendo_buttons(buttons) } else { buttons },
+                            buttons: if translation.host.calibration.nintendo_layout.unwrap_or(cal.nintendo_layout) { super::shm::swap_nintendo_buttons(buttons) } else { buttons },
                             paddles: paddles.iter().enumerate().fold(0, |bits, (i, down)| bits | u8::from(*down) << i),
                             capture: misc,
                             left: [lx_f, ly_f],

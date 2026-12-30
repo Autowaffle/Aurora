@@ -23,6 +23,8 @@ pub struct SteamCalibration {
     pub left_deadzone: Option<f32>,
     pub right_deadzone: Option<f32>,
     pub rumble: Option<bool>,
+    /// A and B, and X and Y, swapped.
+    pub nintendo_layout: Option<bool>,
 }
 
 /// The layout Steam has selected for a game on one controller.
@@ -144,6 +146,7 @@ pub(crate) fn calibration(steam_root: &Path, account: u32, pad: PadId) -> SteamC
         found.left_deadzone = found.left_deadzone.or_else(|| radius("stick_left_deadzone"));
         found.right_deadzone = found.right_deadzone.or_else(|| radius("stick_right_deadzone"));
         found.rumble = found.rumble.or_else(|| number("rumble").map(|v| v != 0));
+        found.nintendo_layout = found.nintendo_layout.or_else(|| number("reverse_button_diamond_layout_v2").map(|v| v != 0));
     }
     found
 }
@@ -235,6 +238,7 @@ pub(crate) fn with_steam_calibration(mut calibration: pads::PadCalibration) -> p
         let steam = self::calibration(&root, account, pad);
         calibration.left_deadzone = steam.left_deadzone.unwrap_or(calibration.left_deadzone);
         calibration.right_deadzone = steam.right_deadzone.unwrap_or(calibration.right_deadzone);
+        calibration.nintendo_layout = steam.nintendo_layout.unwrap_or(calibration.nintendo_layout);
     }
     calibration
 }
@@ -532,15 +536,15 @@ mod tests {
     #[test]
     fn reads_the_controllers_own_calibration() {
         let steam = Steam::new("calibration", &[
-            ("preferences_2dc8-310a-123.vdf", r#""ControllerPersonalization" { "rumble" "0" "stick_left_deadzone" "3277" "stick_right_deadzone" "-1" }"#),
-            ("preferences_DS4abc.vdf", r#""ControllerPersonalization" { "rumble" "-1" "stick_left_deadzone" "-1" "stick_right_deadzone" "6553" }"#),
+            ("preferences_2dc8-310a-123.vdf", r#""ControllerPersonalization" { "rumble" "0" "stick_left_deadzone" "3277" "stick_right_deadzone" "-1" "reverse_button_diamond_layout_v2" "1" }"#),
+            ("preferences_DS4abc.vdf", r#""ControllerPersonalization" { "rumble" "-1" "stick_left_deadzone" "-1" "stick_right_deadzone" "6553" "reverse_button_diamond_layout_v2" "-1" }"#),
         ]);
         let own = calibration(&steam.0, ACCOUNT, PAD);
         assert!((own.left_deadzone.unwrap() - 0.1).abs() < 0.001);
-        assert_eq!((own.right_deadzone, own.rumble), (None, Some(false)));
+        assert_eq!((own.right_deadzone, own.rumble, own.nintendo_layout), (None, Some(false), Some(true)));
         let dualsense = calibration(&steam.0, ACCOUNT, DUALSENSE);
         assert!((dualsense.right_deadzone.unwrap() - 0.2).abs() < 0.001);
-        assert_eq!((dualsense.left_deadzone, dualsense.rumble), (None, None));
+        assert_eq!((dualsense.left_deadzone, dualsense.rumble, dualsense.nintendo_layout), (None, None, None));
         assert_eq!(calibration(&steam.0, 7, PAD), SteamCalibration::default());
     }
 

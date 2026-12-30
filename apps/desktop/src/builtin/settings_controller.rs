@@ -188,6 +188,9 @@ impl ControllerPage {
                     Some(false) => parts.push(t!("Vibration off").to_string()),
                     None => {}
                 }
+                if s.calibration.nintendo_layout == Some(true) {
+                    parts.push(t!("Nintendo button layout").to_string());
+                }
                 if s.layouts > 0 {
                     parts.push(t!("Game layouts: {n}", n = s.layouts));
                 }
