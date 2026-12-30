@@ -244,7 +244,9 @@ pub fn set_mode(doc: &mut LayoutDocument, set: usize, part: Part, new: &str) {
             let mut node = Obj::default().with("id", id.clone()).with("mode", new).with_obj("inputs", inputs);
             if super::menu_kind(new).is_some() {
                 // A menu without places would have nothing to pick.
-                node = node.with_obj("settings", Obj::default().with("touch_menu_button_count", "4"));
+                // A radial menu's first entry is its middle, so it takes one more.
+                let count = if new == "radial_menu" { "5" } else { "4" };
+                node = node.with_obj("settings", Obj::default().with("touch_menu_button_count", count));
             }
             (id, Some(node))
         }

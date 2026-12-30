@@ -2824,6 +2824,7 @@
 "Layer" = "Слой"
 "Layer {n}" = "Слой {n}"
 "Name:" = "Название:"
+"{control} center" = "{control} центр"
 "{control} entry {n}" = "{control} пункт {n}"
 "{control} list {n}" = "{control} список {n}"
 "LT soft pull" = "LT неполное нажатие"

@@ -2717,6 +2717,7 @@
 "Layer" = "Calque"
 "Layer {n}" = "Calque {n}"
 "Name:" = "Nom :"
+"{control} center" = "{control} centre"
 "{control} entry {n}" = "{control} entrée {n}"
 "{control} list {n}" = "{control} liste {n}"
 "LT soft pull" = "LT pression légère"

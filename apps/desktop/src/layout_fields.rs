@@ -44,8 +44,15 @@ fn movement_slots(doc: &LayoutDocument, set: usize, source: &'static str, short:
             let bound = (0..21).rev().find(|i| !editor::presses(doc, set, source, &format!("touch_menu_button_{i}")).is_empty());
             let count = editor::source_number(doc, set, source, "touch_menu_button_count")
                 .map_or(bound.map_or(0, |i| i + 1), |n| n.clamp(0.0, 21.0) as usize);
+            // A radial menu's first entry is its middle, and the ring counts from one.
+            let radial = mode == "radial_menu";
             slots.extend((0..count).map(|i| {
-                slot(source, format!("touch_menu_button_{i}"), t!("{control} entry {n}", control = short, n = i + 1))
+                let name = if radial && i == 0 {
+                    t!("{control} center", control = short)
+                } else {
+                    t!("{control} entry {n}", control = short, n = i + usize::from(!radial))
+                };
+                slot(source, format!("touch_menu_button_{i}"), name)
             }));
         }
         "scrollwheel" => {

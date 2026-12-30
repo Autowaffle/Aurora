@@ -2715,6 +2715,7 @@
 "Layer" = "层"
 "Layer {n}" = "层 {n}"
 "Name:" = "名称："
+"{control} center" = "{control} 中心"
 "{control} entry {n}" = "{control} 项目 {n}"
 "{control} list {n}" = "{control} 列表 {n}"
 "LT soft pull" = "LT 轻扣"

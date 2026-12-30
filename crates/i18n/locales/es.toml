@@ -2717,6 +2717,7 @@
 "Layer" = "Capa"
 "Layer {n}" = "Capa {n}"
 "Name:" = "Nombre:"
+"{control} center" = "{control} centro"
 "{control} entry {n}" = "{control} opción {n}"
 "{control} list {n}" = "{control} lista {n}"
 "LT soft pull" = "LT pulsación suave"
