@@ -17,10 +17,15 @@ fn places(menu: &Menu, scale: f32, room: f32) -> Vec<Rect> {
     match menu.kind {
         MenuKind::Radial => {
             let size = vec2(112.0, 52.0) * scale;
-            // Wide enough that neighbours don't touch.
-            let radius = (n as f32 * (size.x + GAP) / std::f32::consts::TAU).max(170.0 * scale);
+            // The first entry is in the middle, the rest round it. Wide enough
+            // that neighbours don't touch.
+            let outer = n.saturating_sub(1);
+            let radius = (outer as f32 * (size.x + GAP) / std::f32::consts::TAU).max(170.0 * scale);
             (0..n).map(|i| {
-                let angle = i as f32 / n as f32 * std::f32::consts::TAU;
+                if i == 0 {
+                    return at(0.0, 0.0, size);
+                }
+                let angle = (i - 1) as f32 / outer as f32 * std::f32::consts::TAU;
                 at(radius * angle.sin(), -radius * angle.cos(), size)
             }).collect()
         }

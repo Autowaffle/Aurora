@@ -1730,9 +1730,16 @@ impl Keyboard {
 
 // ------------------------------------------------------------------ on-screen menus
 
-/// How far a stick has to be out to point at something in a menu, and how long
-/// a hotbar stays up after it was used. Estimates until measured.
-const MENU_DEADZONE: f32 = 0.5;
+/// How far a stick has to be out to point at a place on a menu's ring. Nearer
+/// the middle, a radial menu has its first entry. Measured on a radial menu.
+const MENU_DEADZONE: f32 = 0.37;
+/// How long a stick coming back from the ring has to stay near the middle
+/// before the middle is picked, so that letting go keeps the ring's pick. An
+/// estimate: Steam picked the middle for a stick that took 240 ms through it.
+const CENTRE_DWELL: Duration = Duration::from_millis(50);
+/// How long a menu holds the button it sends on its own. Measured.
+const MENU_TAP: Duration = Duration::from_millis(134);
+/// How long a hotbar stays up after it was used. An estimate.
 const HOTBAR_LINGER: Duration = Duration::from_millis(1500);
 
 fn menu_kind(mode: &str) -> Option<MenuKind> {
@@ -1778,6 +1785,8 @@ struct MenuState {
     /// A place sent on its own, until then.
     tap: Option<(usize, Duration)>,
     touched: bool,
+    /// Radial menu: since when a stick off the ring has been near the middle.
+    inward: Option<Duration>,
     /// Hotbar: the stick has been moved sideways and not come back yet.
     stepped: bool,
     used: Option<Duration>,
@@ -1785,14 +1794,17 @@ struct MenuState {
 }
 
 impl MenuState {
-    fn step(&mut self, source: Source, view: &SourceView, pad: &PadInput, now: Duration) {
+    /// `rest` is the stick's own deadzone, inside which it is let go.
+    fn step(&mut self, source: Source, view: &SourceView, pad: &PadInput, rest: f32, now: Duration) {
         let settings = &view.settings;
         let places = places(view);
         let [x, y] = pad.vector(source);
         let click = pad.pressed(source, Input::Click);
         let deadzone = settings.number("touchmenu_inner_deadzone").map_or(MENU_DEADZONE, |v| v / FULL_SCALE);
+        let radial = view.mode == "radial_menu";
         let touched = match source {
             _ if source.is_pad() => pad.touch_on(source).is_some_and(|t| t.down),
+            _ if radial => x.hypot(y) > rest,
             _ => x.hypot(y) >= if self.touched { deadzone - 0.05 } else { deadzone },
         };
         let last = self.selected;
@@ -1817,18 +1829,27 @@ impl MenuState {
                 }
                 self.stepped = way != 0;
             }
+        } else if radial {
+            // The first entry is the middle; the rest go clockwise round it from the top.
+            let outer = places - 1;
+            if !touched {
+                (self.selected, self.inward) = (None, None);
+            } else if outer > 0 && x.hypot(y) >= deadzone {
+                let share = x.atan2(y).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                self.selected = Some(1 + (share * outer as f32).round() as usize % outer);
+                self.inward = None;
+            } else {
+                let since = *self.inward.get_or_insert(now);
+                if self.selected.is_none_or(|place| place == 0) || now - since >= CENTRE_DWELL {
+                    self.selected = Some(0);
+                }
+            }
         } else {
             self.selected = touched.then(|| {
-                if view.mode == "touch_menu" {
-                    let columns = columns(places);
-                    let rows = places.div_ceil(columns);
-                    let cell = |v: f32, n: usize| (((v + 1.0) / 2.0 * n as f32) as usize).min(n - 1);
-                    (cell(-y, rows) * columns + cell(x, columns)).min(places - 1)
-                } else {
-                    // Clockwise from the top.
-                    let share = x.atan2(y).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
-                    (share * places as f32).round() as usize % places
-                }
+                let columns = columns(places);
+                let rows = places.div_ceil(columns);
+                let cell = |v: f32, n: usize| (((v + 1.0) / 2.0 * n as f32) as usize).min(n - 1);
+                (cell(-y, rows) * columns + cell(x, columns)).min(places - 1)
             });
         }
         if touched || click || self.selected != last {
@@ -1843,7 +1864,7 @@ impl MenuState {
             _ => None,
         };
         if let Some(place) = tapped {
-            self.tap = Some((place, now + PULSE));
+            self.tap = Some((place, now + MENU_TAP));
         }
         self.tap = self.tap.filter(|(_, end)| now < *end);
         self.touched = touched;
@@ -1874,10 +1895,11 @@ pub fn columns(places: usize) -> usize {
 
 // ------------------------------------------------------------------ scroll wheel
 
-/// Degrees of turning from one notch to the next where the layout names none
-/// (measured), and how far out a stick has to be to turn the wheel (an estimate).
+/// Degrees of turning from one notch to the next where the layout names none,
+/// and how far out a stick has to be to turn the wheel. Both measured; 0.2 is
+/// the smallest push that was tried, and it turned the wheel.
 const WHEEL_STEP: f32 = 90.0;
-const WHEEL_DEADZONE: f32 = 0.5;
+const WHEEL_DEADZONE: f32 = 0.2;
 /// How long each notch holds its button, and the pause before the next one.
 const NOTCH: Duration = Duration::from_millis(40);
 const NOTCH_GAP: Duration = Duration::from_millis(10);
@@ -2499,7 +2521,7 @@ impl Engine {
             self.ignore_held(pad);
             return out;
         }
-        self.follow_presses(pad, now);
+        self.follow_presses(pad, preferences, now);
         let mut down = vec![false; self.states.len()];
         for owner in self.slots.values().filter_map(|s| s.owner) {
             down[owner] = true;
@@ -2676,7 +2698,7 @@ impl Engine {
         sets.get((here + step).rem_euclid(sets.len().max(1) as isize) as usize).copied().unwrap_or(self.set)
     }
 
-    fn follow_presses(&mut self, pad: &PadInput, now: Duration) {
+    fn follow_presses(&mut self, pad: &PadInput, preferences: &Preferences, now: Duration) {
         let binding = |view: &HashMap<Source, SourceView>, source, input| {
             view.get(&source)?.inputs.iter().find(|(i, _)| *i == input).map(|(_, b)| *b)
         };
@@ -2713,7 +2735,13 @@ impl Engine {
         }
         self.menus.retain(|source, _| self.view.get(source).is_some_and(|view| menu_kind(&view.mode).is_some()));
         for (&source, view) in self.view.iter().filter(|(_, view)| menu_kind(&view.mode).is_some()) {
-            self.menus.entry(source).or_default().step(source, view, pad, now);
+            // Not quite nothing, so that a drifting stick can't hold a menu up.
+            let rest = match source {
+                Source::LeftStick => preferences.left_deadzone,
+                Source::RightStick => preferences.right_deadzone,
+                _ => 0.0,
+            };
+            self.menus.entry(source).or_default().step(source, view, pad, rest.max(0.05), now);
         }
         // Directions and soft pulls depend on the layout, so they follow it at once.
         let analog_inputs = |source, input| !BUTTONS.contains(&(source, input));

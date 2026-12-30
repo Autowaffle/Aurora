@@ -509,32 +509,46 @@ fn point(x: f32, y: f32, click: bool) -> PadInput {
 
 #[test]
 fn radial_menu_shows_points_and_sends() {
+    // The first entry is the middle; the other three go round from the top.
     // A stick's radial menu that names nothing sends as the stick is let go.
     let mut rig = menu("radial_menu", "");
-    assert_eq!(rig.hold(point(0.0, -1.0, false), 100).buttons, 0);
-    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, X);
+    assert_eq!(rig.hold(point(0.0, 1.0, false), 100).buttons, 0);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, B);
     // Click.
     let mut rig = menu("radial_menu", r#""touchmenu_button_fire_type" "0""#);
     assert_eq!(rig.engine.layout().unsupported().count(), 0);
     assert_eq!(rig.hold(point(0.0, 0.0, false), 20).menu, None);
-    let out = rig.hold(point(1.0, 0.0, false), 20);
+    let out = rig.hold(point(0.0, 1.0, false), 20);
     let shown = out.menu.expect("a menu");
     assert_eq!((shown.kind, shown.selected), (MenuKind::Radial, Some(1)));
     assert_eq!(shown.items, ["Item A", "Item B", "Item X", "Item Y"]);
     assert_eq!((out.buttons, out.right), (0, [0.0, 0.0]));
-    assert_eq!(rig.hold(point(1.0, 0.0, true), 100).buttons, B);
-    assert_eq!(rig.hold(point(0.0, -1.0, false), 20).buttons, 0);
-    assert_eq!(rig.hold(point(0.0, 0.0, false), 100), PadOutput::default());
+    assert_eq!(rig.hold(point(0.0, 1.0, true), 100).buttons, B);
+    assert_eq!(rig.hold(point(0.87, -0.5, false), 20).buttons, 0);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 200), PadOutput::default());
 
-    // On letting the stick go.
+    // On letting the stick go, and held as long as Steam holds it.
     let mut rig = menu("radial_menu", r#""touchmenu_button_fire_type" "2""#);
-    assert_eq!(rig.hold(point(0.0, -1.0, false), 100).buttons, 0);
-    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, X);
-    assert_eq!(rig.hold(point(0.0, 0.0, false), 100).buttons, 0);
+    assert_eq!(rig.hold(point(-0.87, -0.5, false), 100).buttons, 0);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, Y);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 120).buttons, Y);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 40).buttons, 0);
+
+    // Passing through the middle on the way back keeps the ring's pick.
+    assert_eq!(rig.hold(point(-0.87, -0.5, false), 100).buttons, 0);
+    assert_eq!(rig.hold(point(-0.2, -0.1, false), 20).menu.unwrap().selected, Some(3));
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, Y);
+    rig.hold(point(0.0, 0.0, false), 200);
+    // Staying there picks the middle, as a push that never leaves it does.
+    rig.hold(point(-0.87, -0.5, false), 100);
+    assert_eq!(rig.hold(point(-0.2, -0.1, false), 200).menu.unwrap().selected, Some(0));
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, A);
+    rig.hold(point(0.0, 0.0, false), 200);
+    assert_eq!(rig.hold(point(0.3, 0.0, false), 10).menu.unwrap().selected, Some(0));
 
     // For as long as it is pointed at.
     let mut rig = menu("radial_menu", r#""touchmenu_button_fire_type" "3""#);
-    assert_eq!(rig.hold(point(-1.0, 0.0, false), 200).buttons, Y);
+    assert_eq!(rig.hold(point(-0.87, -0.5, false), 200).buttons, Y);
 }
 
 #[test]
