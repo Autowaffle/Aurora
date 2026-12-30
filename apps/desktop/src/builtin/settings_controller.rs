@@ -47,6 +47,8 @@ pub struct ControllerPage {
     editor_title: String,
     editor_selected: Option<Control>,
     editor_dirty: bool,
+    /// Scroll to the layout editor the next time it is drawn.
+    reveal_editor: bool,
 }
 
 impl ControllerPage {
@@ -55,12 +57,22 @@ impl ControllerPage {
         LayoutRequest { account, app_id, request_id: self.next_req_id }
     }
 
-    /// Open with an optional navigation argument (`"controller"` or `"controller:<app_id>"`).
+    /// Open with an optional navigation argument (`"controller"`,
+    /// `"controller:<app_id>"`, or `"controller:<app_id>:edit"` to go straight
+    /// to that game's layout editor).
     pub fn open_arg(&mut self, arg: &str) {
+        let (arg, edit) = match arg.strip_suffix(":edit") {
+            Some(rest) => (rest, true),
+            None => (arg, false),
+        };
         if let Some(id) = arg.strip_prefix("controller:").and_then(|s| s.parse::<AppId>().ok()) {
             self.selected_app = Some(id);
             self.inspected_app = None;
             self.community_app = None;
+            if edit {
+                self.tab = BindingsTab::Editor;
+                self.reveal_editor = true;
+            }
         }
     }
 
@@ -410,7 +422,7 @@ impl ControllerPage {
             self.selected_app = games.first().map(|(id, _, _)| *id);
         }
 
-        w::card(t).show(ui, |ui| {
+        let card = w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(w::text_semibold(t!("Per-game bindings"), 16.0, t.text));
             ui.add(
@@ -497,6 +509,9 @@ impl ControllerPage {
                 }
             }
         });
+        if std::mem::take(&mut self.reveal_editor) {
+            card.response.scroll_to_me(Some(egui::Align::TOP));
+        }
     }
 
     fn bindings_config_tab(
@@ -1625,5 +1640,19 @@ fn motion_axis_group(ui: &mut Ui, t: &Theme, title: &str, vals: [f32; 3], scale:
             p.line_segment([pos2(mid, rect.top()), pos2(mid, rect.bottom())], Stroke::new(1.0, t.border));
             ui.label(w::text(format!("{val:+.2}"), 11.5, t.text_dim).monospace());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_argument_goes_straight_to_the_layout_editor() {
+        let mut page = ControllerPage::default();
+        page.open_arg("controller:252950");
+        assert!(page.selected_app == Some(252950) && page.tab == BindingsTab::default() && !page.reveal_editor);
+        page.open_arg("controller:620:edit");
+        assert!(page.selected_app == Some(620) && page.tab == BindingsTab::Editor && page.reveal_editor);
     }
 }

@@ -2209,8 +2209,8 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
     );
 
     if open_settings {
-        actions.push(Action::Navigate { page: "settings".into(), arg: Some(format!("controller:{app_id}")) });
-        app.overlay.close();
+        // The overlay shows the page itself, so it has to stay open.
+        actions.push(Action::Navigate { page: "settings".into(), arg: Some(format!("controller:{app_id}:edit")) });
     }
 }
 
