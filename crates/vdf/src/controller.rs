@@ -86,6 +86,15 @@ impl LayoutDocument {
         self.0.obj("controller_mappings").expect("validated layout root")
     }
 
+    pub(crate) fn mappings_mut(&mut self) -> &mut Obj {
+        self.0.0.iter_mut()
+            .find_map(|(k, v)| match v {
+                Value::Obj(o) if k.eq_ignore_ascii_case("controller_mappings") => Some(o),
+                _ => None,
+            })
+            .expect("validated layout root")
+    }
+
     pub fn title(&self) -> Option<&str> {
         let raw = self.mappings().str("title").filter(|title| !title.is_empty())?;
         if let Some(token) = raw.strip_prefix('#') {

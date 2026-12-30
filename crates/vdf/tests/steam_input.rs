@@ -635,6 +635,207 @@ fn directional_swipes_on_a_trackpad() {
     assert_eq!((presses(&out, B), presses(&out, Y)), (2, 0));
 }
 
+mod editing {
+    use vdf::controller::{Control, LayoutDocument, Output};
+    use vdf::steam_input::editor::{self, Part};
+    use vdf::steam_input::{Engine, Layout, PadInput, Preferences};
+
+    const LAYOUT: &str = r#""controller_mappings" {
+        "actions" { "Default" { "title" "Driving" } }
+        "action_layers" { "Aim" { "title" "Aim" } }
+        "group" { "id" "0" "mode" "joystick_move" "settings" { "curve_exponent" "3" "deadzone_inner_radius" "3000" }
+            "inputs" { "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button JOYSTICK_LEFT" } } } } } }
+        "group" { "id" "1" "mode" "trigger" }
+        "preset" { "id" "1" "name" "Aim" "group_source_bindings" { } }
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "joystick active" "1" "left_trigger active" } }
+    }"#;
+
+    fn run(doc: &LayoutDocument, pad: PadInput) -> vdf::steam_input::PadOutput {
+        let mut engine = Engine::new(std::sync::Arc::new(Layout::compile(doc)));
+        let preferences = Preferences { left_deadzone: 0.0, right_deadzone: 0.0, trigger_threshold: 0.0 };
+        engine.step(&pad, &preferences, std::time::Duration::ZERO)
+    }
+
+    #[test]
+    fn sets_are_listed_in_steams_order_with_their_titles() {
+        let doc = LayoutDocument::parse(LAYOUT).unwrap();
+        let sets = editor::sets(&doc);
+        assert_eq!(sets.iter().map(|s| (s.title.as_str(), s.layer)).collect::<Vec<_>>(), [("Driving", false), ("Aim", true)]);
+        assert_eq!(editor::mode(&doc, 0, Part::LeftStick).as_deref(), Some("joystick_move"));
+        assert_eq!(editor::mode(&doc, 1, Part::LeftStick), None);
+    }
+
+    #[test]
+    fn a_changed_setting_is_what_the_engine_runs_after_saving() {
+        let mut doc = LayoutDocument::parse(LAYOUT).unwrap();
+        let half = PadInput { left: [0.5, 0.0], ..Default::default() };
+        let wide = run(&doc, half).left[0];
+        editor::set_setting(&mut doc, 0, Part::LeftStick, "curve_exponent", Some("0"));
+        editor::set_setting(&mut doc, 0, Part::LeftStick, "deadzone_inner_radius", None);
+        let saved = LayoutDocument::parse(&doc.write()).unwrap();
+        let linear = run(&saved, half).left[0];
+        assert!((linear - 0.5).abs() < 0.001, "{linear}");
+        assert!(wide < 0.3, "{wide}");
+        assert_eq!(editor::response(&saved, 0, Part::LeftStick).stick([0.5, 0.0], 0.0), [linear, 0.0]);
+    }
+
+    #[test]
+    fn each_mode_keeps_its_settings_and_the_click() {
+        let mut doc = LayoutDocument::parse(LAYOUT).unwrap();
+        editor::set_mode(&mut doc, 0, Part::LeftStick, "dpad");
+        let up = PadInput { left: [0.0, 1.0], buttons: 0x0040, ..Default::default() };
+        let out = run(&LayoutDocument::parse(&doc.write()).unwrap(), up);
+        assert_eq!(out.buttons, 0x0001 | 0x0040, "d-pad up and the stick click");
+        assert_eq!(out.left, [0.0, 0.0]);
+        editor::set_mode(&mut doc, 0, Part::LeftStick, "joystick_move");
+        assert_eq!(editor::number(&doc, 0, Part::LeftStick, "curve_exponent"), Some(3.0));
+        let out = run(&doc, up);
+        assert_eq!(out.buttons, 0x0040);
+        assert!(out.left[1] > 0.9);
+    }
+
+    #[test]
+    fn a_part_the_set_left_alone_can_be_given_a_mode() {
+        let mut doc = LayoutDocument::parse(LAYOUT).unwrap();
+        editor::set_mode(&mut doc, 0, Part::RightStick, "joystick_move");
+        editor::set_setting(&mut doc, 0, Part::RightStick, "invert_x", Some("1"));
+        let out = run(&doc, PadInput { right: [1.0, 0.0], ..Default::default() });
+        assert!(out.right[0] < -0.9);
+    }
+
+    #[test]
+    fn plain_remaps_get_a_gamepad_to_edit() {
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(Control::A, &Output::Pad(Control::B));
+        let full = editor::editable(&doc);
+        assert_eq!(editor::sets(&full).len(), 1);
+        assert_eq!(editor::mode(&full, 0, Part::LeftStick).as_deref(), Some("joystick_move"));
+        assert_eq!(full.overrides().count(), 1);
+    }
+}
+
+mod binding {
+    use vdf::controller::{Control, LayoutDocument, Output};
+    use vdf::steam_input::editor::{self, Command, Press};
+    use vdf::steam_input::{Engine, Layout, PadInput, PadOutput, Preferences, System};
+
+    fn plain() -> LayoutDocument {
+        editor::editable(&LayoutDocument::automatic())
+    }
+
+    /// Run `doc` through presses of (buttons, at this millisecond).
+    fn run(doc: &LayoutDocument, steps: &[(u16, u64)]) -> Vec<PadOutput> {
+        let saved = LayoutDocument::parse(&doc.write()).unwrap();
+        let mut engine = Engine::new(std::sync::Arc::new(Layout::compile(&saved)));
+        let preferences = Preferences { left_deadzone: 0.0, right_deadzone: 0.0, trigger_threshold: 0.0 };
+        steps.iter().map(|&(buttons, at)| {
+            let pad = PadInput { buttons, ..Default::default() };
+            engine.step(&pad, &preferences, std::time::Duration::from_millis(at))
+        }).collect()
+    }
+
+    const A: u16 = 0x1000;
+    const B: u16 = 0x2000;
+
+    fn press(command: Command) -> Press {
+        Press::new(&editor::command_text(&command))
+    }
+
+    #[test]
+    fn every_output_survives_being_written_as_steam_writes_it() {
+        let outputs = [
+            Output::Unassigned, Output::Pad(Control::A), Output::Pad(Control::LB), Output::Pad(Control::RT),
+            Output::Pad(Control::L3), Output::Pad(Control::Back), Output::Pad(Control::Up), Output::Key(0x20), Output::Key(0x57),
+            Output::Key(0x70), Output::Key(0x10), Output::MouseButton(1), Output::MouseButton(5), Output::Wheel(-1),
+        ];
+        for output in outputs {
+            let command = Command::Output(output);
+            assert_eq!(editor::parse_command(&editor::command_text(&command)), command);
+        }
+        for command in [Command::Screenshot, Command::Keyboard, Command::QuitGame, Command::HoldLayer(1), Command::AddLayer(0),
+            Command::RemoveLayer(2), Command::ChangeSet(3), Command::NextSet, Command::PreviousSet] {
+            assert_eq!(editor::parse_command(&editor::command_text(&command)), command);
+        }
+    }
+
+    #[test]
+    fn a_long_press_can_be_added_to_a_button() {
+        let mut doc = plain();
+        let mut presses = editor::presses(&doc, 0, "button_diamond", "button_a");
+        assert_eq!(presses.len(), 1);
+        let mut long = press(Command::Output(Output::Pad(Control::B)));
+        long.set_kind("Long_Press");
+        long.set("long_press_time", Some("200"));
+        presses.push(long);
+        editor::set_presses(&mut doc, 0, "button_diamond", "button_a", &presses);
+        let out = run(&doc, &[(A, 0), (A, 250)]);
+        assert_eq!(out[1].buttons & B, B);
+        assert_eq!(editor::presses(&doc, 0, "button_diamond", "button_a")[1].number("long_press_time"), Some(200.0));
+    }
+
+    #[test]
+    fn water_remaps_move_into_the_layout_when_edited() {
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(Control::A, &Output::Pad(Control::B));
+        let mut doc = editor::editable(&doc);
+        let mut presses = editor::presses(&doc, 0, "button_diamond", "button_a");
+        assert_eq!(editor::parse_command(&presses[0].commands()[0]), Command::Output(Output::Pad(Control::B)));
+        presses[0].set_commands(&[editor::command_text(&Command::Screenshot)]);
+        editor::set_presses(&mut doc, 0, "button_diamond", "button_a", &presses);
+        assert_eq!(doc.overrides().count(), 0);
+        let out = run(&doc, &[(A, 0)]);
+        assert_eq!((out[0].buttons, out[0].commands.as_slice()), (0, [System::Screenshot].as_slice()));
+    }
+
+    #[test]
+    fn a_new_layer_can_be_held_and_bound() {
+        let mut doc = plain();
+        let layer = editor::add_set(&mut doc, "Aim", true, 0);
+        assert_eq!(editor::sets(&doc)[layer].title, "Aim");
+        assert!(editor::sets(&doc)[layer].layer);
+        editor::set_presses(&mut doc, 0, "switch", "left_bumper", &[press(Command::HoldLayer(layer))]);
+        editor::set_presses(&mut doc, layer, "button_diamond", "button_a", &[press(Command::Output(Output::Pad(Control::Y)))]);
+        let out = run(&doc, &[(0x0100, 0), (0x0100 | A, 10), (0, 20), (A, 30)]);
+        assert_eq!(out[1].buttons, 0x8000);
+        assert_eq!(out[3].buttons, A);
+    }
+
+    #[test]
+    fn a_new_set_starts_as_a_copy_and_removing_one_renumbers_commands() {
+        let mut doc = plain();
+        let driving = editor::add_set(&mut doc, "Driving", false, 0);
+        let aim = editor::add_set(&mut doc, "Aim", true, 0);
+        assert_eq!(editor::presses(&doc, driving, "button_diamond", "button_a").len(), 1);
+        editor::rename_set(&mut doc, driving, "Flying");
+        assert_eq!(editor::sets(&doc)[driving].title, "Flying");
+        editor::set_presses(&mut doc, 0, "switch", "left_bumper", &[press(Command::HoldLayer(aim))]);
+        editor::set_presses(&mut doc, 0, "switch", "right_bumper", &[press(Command::ChangeSet(driving))]);
+
+        editor::remove_set(&mut doc, driving);
+        let sets = editor::sets(&doc);
+        assert_eq!(sets.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Default", "Aim"]);
+        let held = editor::presses(&doc, 0, "switch", "left_bumper");
+        assert_eq!(editor::parse_command(&held[0].commands()[0]), Command::HoldLayer(1));
+        assert!(editor::presses(&doc, 0, "switch", "right_bumper")[0].commands().is_empty());
+        LayoutDocument::parse(&doc.write()).unwrap();
+        editor::remove_set(&mut doc, 0);
+        assert_eq!(editor::sets(&doc).len(), 2, "the last action set stays");
+    }
+}
+
+#[test]
+fn a_layout_can_carry_its_own_vibration_choice() {
+    use vdf::steam_input::{Layout, editor};
+    let mut doc = vdf::controller::LayoutDocument::automatic();
+    assert_eq!(Layout::compile(&doc).rumble(), None);
+    editor::set_rumble(&mut doc, Some(false));
+    for doc in [doc.clone(), editor::editable(&doc)] {
+        assert_eq!(Layout::compile(&doc).rumble(), Some(false));
+    }
+    editor::set_rumble(&mut doc, None);
+    assert_eq!(Layout::compile(&doc).rumble(), None);
+}
+
 /// A right trigger with a soft press on its full pull's input.
 fn soft_press(settings: &str) -> Rig {
     Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "trigger" "inputs" {{
@@ -1053,4 +1254,14 @@ fn a_stick_moves_the_mouse_as_fast_as_steam_does() {
         r#""deadzone_enable_type" "0" "mouse_dampening_trigger" "1" "mouse_trigger_clamp_amount" "75""#);
     let pulled = PadInput { right: [1.0, 0.0], triggers: [0.0, 0.5], ..Default::default() };
     near(rig.hold(pulled, 4).motion[0], 9.03);
+}
+
+#[test]
+fn naming_a_command_keeps_its_words_and_icon() {
+    use vdf::steam_input::editor::{command_name, named_command};
+    let command = "key_press M, Old, icon.png #fff";
+    assert_eq!(command_name(command), "Old");
+    let renamed = named_command(command, "Map, \"big\"");
+    assert_eq!(renamed, "key_press M, Map big, icon.png #fff");
+    assert_eq!(command_name(&named_command("key_press M", "Map")), "Map");
 }

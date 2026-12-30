@@ -451,7 +451,11 @@ fn publish(
             // The game's own actions are answered on the other side, from an untouched pad.
             raw: game.native_actions && compiled.is_some_and(|c| c.native),
             layout: compiled.filter(|c| !c.native).map(|c| c.layout.clone()),
-            calibration: SteamCalibration { rumble: app_rumble.or(steam.rumble), ..steam },
+            // The layout's own choice comes first, then Steam's for the game.
+            calibration: SteamCalibration {
+                rumble: compiled.and_then(|c| c.layout.rumble()).or(app_rumble).or(steam.rumble),
+                ..steam
+            },
         });
     }
     pads::set_layouts(id, pads_out);
