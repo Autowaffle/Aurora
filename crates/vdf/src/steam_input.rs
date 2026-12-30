@@ -32,12 +32,12 @@ const DIRECTION_DEADZONE: f32 = 0.37;
 const DIRECTION_SLACK: f32 = 0.04;
 /// Mouse speed of a fully deflected stick at 100% sensitivity, in pixels per second.
 const STICK_MOUSE_SPEED: f32 = 1500.0;
-/// The same in a Steam layout: with no sensitivity named (measured), and for
-/// each unit of one (from a single reading, at 200).
-const LAYOUT_MOUSE_SPEED: f32 = 4500.0;
-const MOUSE_SPEED_PER_SENSITIVITY: f32 = 16.4;
-/// Unless a layout names a curve, its stick moves the mouse by the deflection
-/// raised to this. Measured.
+/// The same in a Steam layout: with no sensitivity named, and for each unit
+/// of one. Measured, the second at 25, 50, 100, 200 and 400.
+const LAYOUT_MOUSE_SPEED: f32 = 4515.0;
+const MOUSE_SPEED_PER_SENSITIVITY: f32 = 16.44;
+/// Unless a layout names a curve, its stick moves the mouse by each axis's
+/// deflection raised to this. Measured.
 const LAYOUT_MOUSE_POWER: f32 = 1.5;
 /// Pixels per radian of controller rotation at 100% sensitivity.
 const GYRO_MOUSE_SPEED: f32 = 300.0;
@@ -65,8 +65,10 @@ const SCREEN_ASPECT: f32 = 16.0 / 9.0;
 /// Measured. The size is Steam's default.
 const REGION_RADIUS: f32 = 1.275;
 const REGION_SIZE: f32 = 80.0;
-/// Between a camera reset's look down and its way back. Measured.
-const CAMERA_PAUSE: Duration = Duration::from_millis(30);
+/// Milliseconds between a camera reset's look down and its way back, for each
+/// square root of the command's middle number. Fits what was measured at 0,
+/// 200 and 1000.
+const CAMERA_PAUSE_MS: f32 = 2.05;
 /// The longest a camera command may take, whatever a layout says.
 const LONGEST_TURN: Duration = Duration::from_secs(5);
 /// How much trigger dampening takes off where the layout names no amount, in percent.
@@ -683,7 +685,7 @@ enum Action {
     /// Move the mouse by a number of pixels.
     MoveBy([f32; 2]),
     /// Look all the way up or down by `dip` degrees, wait, then come back by `level`.
-    CameraReset { dip: f32, level: f32 },
+    CameraReset { dip: f32, pause: Duration, level: f32 },
     /// Turn the camera by so many degrees over a time.
     Spin { degrees: f32, time: Duration },
     /// Turn the camera to face the way `from` points, over a time.
@@ -1093,8 +1095,8 @@ fn argument_action(name: &str, raw: &str) -> Option<Action> {
             returns: rest.first().is_some_and(|r| *r != 0.0),
         },
         ("mouse_delta", &[x, y, ..]) => Action::MoveBy([x, y]),
-        // Down angle, a number that didn't change the pause when measured, back angle.
-        ("camera_reset", &[dip, _, level, ..]) => Action::CameraReset { dip, level },
+        // Down angle, how long to stay there, back angle.
+        ("camera_reset", &[dip, stay, level, ..]) => Action::CameraReset { dip, pause: millis(CAMERA_PAUSE_MS * stay.max(0.0).sqrt()), level },
         // The angle and the time it takes.
         ("dots_per_360_calibration_spin", &[degrees, ms, ..]) => Action::Spin { degrees, time: millis(ms) },
         // Red, green, blue, brightness, saturation and which kind of colour.
@@ -2318,7 +2320,7 @@ impl Motion {
 }
 
 /// What "trigger dampening" leaves of a source's movement just now.
-fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadInput, unnamed: f32) -> f32 {
+fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadInput) -> f32 {
     // Off, right, left or both on the soft pull; then the same on soft or full.
     let Some(kind @ 1..=6) = settings.number("mouse_dampening_trigger").map(|v| v as i32) else { return 1.0 };
     let pulled = |side: usize| {
@@ -2336,7 +2338,7 @@ fn dampening(view: &HashMap<Source, SourceView>, settings: &Settings, pad: &PadI
     if !sides.iter().any(|&side| pulled(side)) {
         return 1.0;
     }
-    1.0 - (settings.number("mouse_trigger_clamp_amount").unwrap_or(unnamed) / 100.0).clamp(0.0, 1.0)
+    1.0 - (settings.number("mouse_trigger_clamp_amount").unwrap_or(DAMPENING_AMOUNT) / 100.0).clamp(0.0, 1.0)
 }
 
 /// Camera movement a command still owes, spread over its time.
@@ -2578,10 +2580,10 @@ impl Engine {
                     out.motion[0] += x;
                     out.motion[1] += y;
                 },
-                &Action::CameraReset { dip, level } => if fired {
+                &Action::CameraReset { dip, pause, level } => if fired {
                     // Down the screen is positive.
                     turns.push(Turn::new(now, Duration::ZERO, [0.0, dip * dots]));
-                    turns.push(Turn::new(now + CAMERA_PAUSE, Duration::ZERO, [0.0, -level * dots]));
+                    turns.push(Turn::new(now + pause, Duration::ZERO, [0.0, -level * dots]));
                 },
                 &Action::Spin { degrees, time } => if fired {
                     turns.push(Turn::new(now, time, [degrees * dots, 0.0]));
@@ -2825,9 +2827,8 @@ impl Engine {
                 }
                 v
             };
-            // Measured: a stick as mouse isn't slowed where no amount is named.
-            let unnamed = if matches!(view.analog, Analog::StickMouse(..)) { 0.0 } else { DAMPENING_AMOUNT };
-            let damp = dampening(&self.view, &view.settings, pad, unnamed);
+            // Measured: a stick as mouse isn't slowed by the triggers, whatever the amount.
+            let damp = if matches!(view.analog, Analog::StickMouse(..)) { 1.0 } else { dampening(&self.view, &view.settings, pad) };
             let mut push = |side: usize, v: [f32; 2]| (0..2).for_each(|i| sticks[side][i] += v[i] * damp);
             // Mouse movement from this source.
             let mut moved = [0.0f32; 2];
@@ -2843,9 +2844,8 @@ impl Engine {
                 }
                 Analog::StickMouse(response, speed, power) => {
                     let [x, y] = response.stick(vector(), preference);
-                    let distance = x.hypot(y);
-                    let share = if distance > 0.0 { distance.min(1.0).powf(power - 1.0) } else { 0.0 };
-                    moved = [x * share * speed * seconds, -y * share * speed * seconds];
+                    let [x, y] = [x, y].map(|a| a.abs().min(1.0).powf(power).copysign(a));
+                    moved = [x * speed * seconds, -y * speed * seconds];
                 }
                 Analog::Trigger(response, target) => {
                     if let (Some(side), Some(target)) = (source.trigger_side(), target) {

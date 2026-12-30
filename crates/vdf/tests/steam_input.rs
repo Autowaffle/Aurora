@@ -854,14 +854,14 @@ fn stick_shapes_match_what_steam_sent() {
 #[test]
 fn a_trigger_pull_dampens_the_mouse() {
     // Right trigger, soft pull only, three quarters off.
-    let mut rig = on("right_joystick", "joystick_mouse",
-        r#""deadzone_enable_type" "0" "mouse_dampening_trigger" "1" "mouse_trigger_clamp_amount" "75""#);
+    let mut rig = on("gyro", "gyro_to_mouse",
+        r#""gyro_ratchet_button_mask" "0" "mouse_dampening_trigger" "1" "mouse_trigger_clamp_amount" "75""#);
     let mut moved = |trigger| {
-        let pad = PadInput { right: [1.0, 0.0], triggers: [0.0, trigger], ..Default::default() };
+        let pad = PadInput { gyro: Some([0.0, -1.0, 0.0]), triggers: [0.0, trigger], ..Default::default() };
         rig.hold(pad, 4).motion[0]
     };
     let free = moved(0.0);
-    assert!(free > 1.0);
+    assert!(free > 0.5);
     near(moved(0.5) / free, 0.25);
     near(moved(1.0) / free, 1.0);
 }
@@ -947,11 +947,11 @@ fn commands_that_move_the_mouse() {
     assert_eq!(total(&presses(&mut rig, 100)), [72.0, -3.0]);
 
     // Down as far as it goes, then back to the horizon after the wait.
-    let mut rig = bind("camera_reset 180 66 90, , ");
+    let mut rig = bind("camera_reset 180 200 90, , ");
     let out = presses(&mut rig, 200);
     // 180 and 90 degrees at Steam's 6545 dots a turn.
     assert!((out[0].motion[1] - 3272.0).abs() <= 1.0);
-    assert_eq!(out.iter().position(|o| o.motion[1] < 0.0), Some(15));
+    assert_eq!(out.iter().position(|o| o.motion[1] < 0.0), Some(14));
     assert!((total(&out)[1] - 1636.0).abs() <= 2.0);
 
     // A full turn over half a second.
@@ -1041,11 +1041,16 @@ fn a_stick_moves_the_mouse_as_fast_as_steam_does() {
         rig.collect(PadInput { right: [x, 0.0], ..Default::default() }, 1000).iter().map(|o| o.motion[0]).sum::<f32>()
     };
     // The first step has no time behind it yet.
-    assert!((second("", 1.0) - 4500.0).abs() < 15.0);
-    assert!((second("", 0.5) - 1591.0).abs() < 15.0);
-    assert!((second(r#""sensitivity" "200""#, 1.0) - 3280.0).abs() < 15.0);
-    // Dampening that names no amount leaves a stick's mouse alone.
-    let mut rig = on("right_joystick", "joystick_mouse", r#""deadzone_enable_type" "0" "mouse_dampening_trigger" "1""#);
+    assert!((second("", 1.0) - 4515.0).abs() < 15.0);
+    assert!((second("", 0.5) - 1596.0).abs() < 15.0);
+    assert!((second(r#""sensitivity" "200""#, 1.0) - 3288.0).abs() < 15.0);
+    // Each axis follows the curve on its own.
+    let mut rig = on("right_joystick", "joystick_mouse", r#""deadzone_enable_type" "0""#);
+    let across = PadInput { right: [0.7071, 0.7071], ..Default::default() };
+    near(rig.hold(across, 4).motion[0], 4515.0 * 0.5946 * 0.002);
+    // Trigger dampening leaves a stick's mouse alone, whatever the amount.
+    let mut rig = on("right_joystick", "joystick_mouse",
+        r#""deadzone_enable_type" "0" "mouse_dampening_trigger" "1" "mouse_trigger_clamp_amount" "75""#);
     let pulled = PadInput { right: [1.0, 0.0], triggers: [0.0, 0.5], ..Default::default() };
-    near(rig.hold(pulled, 4).motion[0], 9.0);
+    near(rig.hold(pulled, 4).motion[0], 9.03);
 }
