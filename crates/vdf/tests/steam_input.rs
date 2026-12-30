@@ -115,7 +115,7 @@ fn reads_steams_names_for_buttons() {
 fn full_pull_does_not_cut_an_analog_trigger_short() {
     let mut rig = Rig::new(STICKS);
     let out = rig.hold(PadInput { triggers: [0.95, 0.8], ..Default::default() }, 4);
-    near(out.triggers[0], 0.95);
+    near(out.triggers[0], (0.95 - 0.04) / 0.93);
     assert_eq!(out.triggers[1], 0.0);
 }
 
@@ -343,13 +343,13 @@ fn mouse_from_sticks_gyro_and_trackpads() {
 #[test]
 fn names_what_it_cannot_do() {
     let text = r#""controller_mappings" {
-        "group" { "id" "0" "mode" "mouse_region" }
+        "group" { "id" "0" "mode" "2dscroll" }
         "group" { "id" "1" "mode" "flickstick" }
         "group" { "id" "2" "mode" "switches" "inputs" { "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "controller_action toggle_magnifier" } } } } } }
-        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "left_trackpad active" "1" "right_joystick inactive" "2" "switch active" } } }"#;
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "gyro active" "1" "right_joystick inactive" "2" "switch active" } } }"#;
     let layout = Layout::compile(&LayoutDocument::parse(text).unwrap());
     // The inactive flick stick isn't missed.
-    assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action toggle_magnifier\"", "mode \"mouse_region\" on the left trackpad"]);
+    assert_eq!(layout.unsupported().collect::<Vec<_>>(), ["command \"controller_action toggle_magnifier\"", "mode \"2dscroll\" on the gyro"]);
 }
 
 /// A right trigger whose soft pull is X and whose full pull is Y.
@@ -378,9 +378,9 @@ fn simple_and_hair_triggers() {
     let mut rig = two_stage(1);
     assert_eq!(pull(&mut rig, 0.6, 20), X);
     // Letting off a little releases it, pulling again fires it, all above the threshold.
-    assert_eq!(pull(&mut rig, 0.5, 20), 0);
     assert_eq!(pull(&mut rig, 0.45, 20), 0);
-    assert_eq!(pull(&mut rig, 0.55, 20), X);
+    assert_eq!(pull(&mut rig, 0.42, 20), 0);
+    assert_eq!(pull(&mut rig, 0.6, 20), X);
     assert_eq!(pull(&mut rig, 0.0, 20), 0);
 }
 
@@ -486,6 +486,8 @@ fn flick_stick_turns_to_where_it_points_and_then_with_it() {
         let angle = (90.0 + 2.0 * step as f32).to_radians();
         total += moved(rig.collect(stick(angle.sin(), angle.cos()), 2));
     }
+    // Sweeping is smoothed a little unless the layout says otherwise.
+    total += moved(rig.collect(stick(0.0, -1.0), 300));
     assert!((total - 900.0).abs() < 1.0, "{total}");
     // Letting go turns nothing back.
     assert_eq!(moved(rig.collect(stick(0.0, 0.0), 200)), 0.0);
@@ -507,8 +509,12 @@ fn point(x: f32, y: f32, click: bool) -> PadInput {
 
 #[test]
 fn radial_menu_shows_points_and_sends() {
-    // Click.
+    // A stick's radial menu that names nothing sends as the stick is let go.
     let mut rig = menu("radial_menu", "");
+    assert_eq!(rig.hold(point(0.0, -1.0, false), 100).buttons, 0);
+    assert_eq!(rig.hold(point(0.0, 0.0, false), 2).buttons, X);
+    // Click.
+    let mut rig = menu("radial_menu", r#""touchmenu_button_fire_type" "0""#);
     assert_eq!(rig.engine.layout().unsupported().count(), 0);
     assert_eq!(rig.hold(point(0.0, 0.0, false), 20).menu, None);
     let out = rig.hold(point(1.0, 0.0, false), 20);
@@ -611,4 +617,390 @@ fn directional_swipes_on_a_trackpad() {
     }
     out.extend(rig.collect(finger(0.8, 0.5), 200));
     assert_eq!((presses(&out, B), presses(&out, Y)), (2, 0));
+}
+
+/// A right trigger with a soft press on its full pull's input.
+fn soft_press(settings: &str) -> Rig {
+    Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "trigger" "inputs" {{
+            "click" {{ "activators" {{
+                "Full_Press" {{ "bindings" {{ "binding" "xinput_button Y" }} }}
+                "Soft_Press" {{ "bindings" {{ "binding" "xinput_button X" }} "settings" {{ {settings} }} }}
+            }} }} }} "settings" {{ "output_trigger" "0" }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "right_trigger active" }} }} }}"#))
+}
+
+#[test]
+fn a_soft_press_has_its_own_threshold() {
+    let mut rig = soft_press(r#""activation_threshold" "16384""#);
+    assert_eq!(pull(&mut rig, 0.4, 20), 0);
+    assert_eq!(pull(&mut rig, 0.6, 20), X);
+    assert_eq!(pull(&mut rig, 1.0, 20), X | Y);
+    assert_eq!(pull(&mut rig, 0.3, 20), 0);
+}
+
+#[test]
+fn soft_press_styles_work_as_the_trigger_styles_do() {
+    // Hair trigger: easing off lets go, pulling again presses.
+    let mut rig = soft_press(r#""activation_threshold" "8000" "soft_press_sytle" "1""#);
+    assert_eq!(pull(&mut rig, 0.7, 20), X);
+    assert_eq!(pull(&mut rig, 0.55, 20), 0);
+    assert_eq!(pull(&mut rig, 0.72, 20), X);
+    // Hip fire: a quick pull to the end skips the soft press.
+    let mut rig = soft_press(r#""activation_threshold" "8000" "soft_press_sytle" "3""#);
+    assert_eq!(pull(&mut rig, 0.5, 20), 0);
+    assert_eq!(pull(&mut rig, 1.0, 400), Y);
+    // A slow one sends it, and the full press on top.
+    assert_eq!(pull(&mut rig, 0.0, 100), 0);
+    assert_eq!(pull(&mut rig, 0.5, 400), X);
+    assert_eq!(pull(&mut rig, 1.0, 20), X | Y);
+    // Exclusive: once the soft press is in, the full one stays out.
+    let mut rig = soft_press(r#""activation_threshold" "8000" "soft_press_sytle" "5""#);
+    assert_eq!(pull(&mut rig, 0.5, 400), X);
+    assert_eq!(pull(&mut rig, 1.0, 20), X);
+}
+
+#[test]
+fn an_inverted_soft_press_is_on_below_its_threshold() {
+    let mut rig = soft_press(r#""activation_threshold" "16384" "edge_binding_invert" "1""#);
+    assert_eq!(pull(&mut rig, 0.2, 20), X);
+    assert_eq!(pull(&mut rig, 0.8, 20), 0);
+}
+
+#[test]
+fn a_soft_press_on_a_button_is_its_press() {
+    let mut rig = Rig::new(&buttons(r#""button_a" { "activators" { "Soft_Press" { "bindings" { "binding" "xinput_button X" } } } }"#));
+    assert_eq!(rig.press(A, 20).buttons, X);
+    assert_eq!(rig.press(0, 20).buttons, 0);
+}
+
+/// A flick stick on the right, ten pixels to the degree.
+fn flick(settings: &str) -> Rig {
+    Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "flickstick"
+            "settings" {{ "flickstick_rotation_sensitivity" "3600" {settings} }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "right_joystick active" }} }} }}"#))
+}
+
+/// The degrees turned while the right stick points `angle` degrees from ahead, from rest.
+fn flicked(rig: &mut Rig, angle: f32, ms: u64) -> f32 {
+    rig.hold(PadInput::default(), 20);
+    pointed(rig, angle, ms)
+}
+
+fn pointed(rig: &mut Rig, angle: f32, ms: u64) -> f32 {
+    let (x, y) = angle.to_radians().sin_cos();
+    rig.collect(PadInput { right: [x, y], ..Default::default() }, ms).iter().map(|o| o.motion[0] / 10.0).sum()
+}
+
+#[test]
+fn flicks_snap_to_the_chosen_angles() {
+    for (mode, from, to) in [("1", 100.0, 180.0), ("2", 100.0, 90.0), ("3", 100.0, 120.0), ("4", 100.0, 90.0), ("4", -120.0, -135.0)] {
+        let mut rig = flick(&format!(r#""flickstick_snap_mode" "{mode}""#));
+        let turned = flicked(&mut rig, from, 300).abs();
+        assert!((turned - f32::abs(to)).abs() < 0.5, "mode {mode}: {turned}");
+    }
+    // Close to ahead, a snapped flick turns nothing.
+    assert_eq!(flicked(&mut flick(r#""flickstick_snap_mode" "2""#), 30.0, 300), 0.0);
+    // Forward only: a 60 degree wedge ahead stays put, everything else is exact.
+    let mut rig = flick(r#""flickstick_snap_mode" "5" "flickstick_forward_deadzone_angle" "240""#);
+    assert_eq!(flicked(&mut rig, 25.0, 300), 0.0);
+    assert!((flicked(&mut rig, 40.0, 300) - 40.0).abs() < 0.5);
+    // Where the layout names no angle, the wedge is Steam's seven degrees.
+    let mut rig = flick(r#""flickstick_snap_mode" "5""#);
+    assert_eq!(flicked(&mut rig, 3.0, 300), 0.0);
+    assert!((flicked(&mut rig, 5.0, 300) - 5.0).abs() < 0.5);
+    // The front angle counts for nothing in the other modes.
+    let mut rig = flick(r#""flickstick_forward_deadzone_angle" "240""#);
+    assert!((flicked(&mut rig, 25.0, 300) - 25.0).abs() < 0.5);
+}
+
+#[test]
+fn flick_tightness_sets_how_fast_it_turns() {
+    // Loosest closes on the target with a time constant of 100 ms, tightest is there at once.
+    let mut loose = flick(r#""flickstick_snap_tightness" "0""#);
+    let part = flicked(&mut loose, 90.0, 100);
+    assert!((55.0..59.0).contains(&part), "{part}");
+    // Unnamed, it is Steam's 80%: most of the way in 50 ms.
+    let part = flicked(&mut flick(""), 90.0, 50);
+    assert!((80.0..86.0).contains(&part), "{part}");
+    // 80 as saved is what Steam shows as 100%.
+    assert!((flicked(&mut flick(r#""flickstick_snap_tightness" "80""#), 90.0, 4) - 90.0).abs() < 0.5);
+}
+
+#[test]
+fn sweeping_can_be_smoothed_and_dampened_on_the_way_back() {
+    let mut smooth = flick(r#""flickstick_sweep_tightness" "0" "deadzone_inner_radius" "16384""#);
+    flicked(&mut smooth, 0.0, 20);
+    // The sweep arrives late, and all of it.
+    let first = pointed(&mut smooth, 20.0, 10);
+    assert!(first > 0.0 && first < 5.0, "{first}");
+    assert!((first + pointed(&mut smooth, 20.0, 1000) - 20.0).abs() < 0.5);
+    // Sliding home while still turning: the faster it comes back, the less it sweeps.
+    let turned = |settings: &str| {
+        let mut rig = flick(&format!(r#""deadzone_inner_radius" "16384" "flickstick_sweep_tightness" "80" {settings}"#));
+        rig.hold(PadInput::default(), 20);
+        rig.hold(PadInput { right: [0.0, 1.0], ..Default::default() }, 300);
+        let angle = 10f32.to_radians();
+        rig.hold(PadInput { right: [0.7 * angle.sin(), 0.7 * angle.cos()], ..Default::default() }, 2).motion[0]
+    };
+    assert!((turned(r#""flickstick_depression_speed" "0""#) - 100.0).abs() < 1.0);
+    // Dampened unless the layout turns it off.
+    assert_eq!(turned(""), 0.0);
+    assert_eq!(turned(r#""flickstick_depression_speed" "20""#), 0.0);
+}
+
+#[test]
+fn a_jittering_stick_still_sweeps() {
+    let mut rig = flick("");
+    flicked(&mut rig, 0.0, 300);
+    let mut turned = 0.0;
+    for step in 1..=90 {
+        let reach = if step % 2 == 0 { 1.0 } else { 0.99 };
+        let (x, y) = (step as f32).to_radians().sin_cos();
+        let held = PadInput { right: [reach * x, reach * y], ..Default::default() };
+        turned += rig.collect(held, 4).iter().map(|o| o.motion[0] / 10.0).sum::<f32>();
+    }
+    assert!(turned > 75.0, "{turned}");
+}
+
+#[test]
+fn sweep_sensitivity_is_eight_saved_units_to_a_turn_for_a_turn() {
+    for (settings, degrees) in [("", 20.0), (r#""flickstick_sweep_sensitivity" "8""#, 20.0), (r#""flickstick_sweep_sensitivity" "48""#, 120.0)] {
+        let mut rig = flick(settings);
+        flicked(&mut rig, 0.0, 300);
+        let turned = pointed(&mut rig, 20.0, 300);
+        assert!((turned - degrees).abs() < 0.5, "{settings}: {turned}");
+    }
+}
+
+/// One group on one source.
+fn on(source: &str, mode: &str, settings: &str) -> Rig {
+    Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "{mode}" "settings" {{ {settings} }} }}
+        "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "{source} active" }} }} }}"#))
+}
+
+/// A finger on the right trackpad, or none.
+fn finger(at: Option<(f32, f32)>) -> PadInput {
+    let touch = at.map_or_else(Touch::default, |(x, y)| Touch { down: true, x, y, click: false });
+    PadInput { touch: [Touch::default(), touch], two_trackpads: true, ..Default::default() }
+}
+
+/// Slide the finger right at `speed` pad widths a second and return the last output.
+fn slide(rig: &mut Rig, speed: f32, ms: u64) -> PadOutput {
+    let mut out = PadOutput::default();
+    for i in 0..=ms / 2 {
+        out = rig.hold(finger(Some((0.1 + speed * i as f32 * 0.002, 0.5))), 2);
+    }
+    out
+}
+
+#[test]
+fn mouse_joystick_sends_at_least_the_games_deadzone() {
+    let mut rig = on("right_joystick", "mouse_joystick",
+        r#""output_joystick" "1" "deadzone_enable_type" "0" "mousejoystick_deadzone_x" "8192""#);
+    let out = rig.hold(PadInput { right: [0.5, 0.0], ..Default::default() }, 2);
+    near(out.right[0], 0.625);
+    assert_eq!(out.right[1], 0.0);
+    assert_eq!(rig.hold(PadInput::default(), 2).right, [0.0, 0.0]);
+    // The camera modes' own sensitivity scales the stick.
+    let mut rig = on("right_joystick", "joystick_camera", r#""deadzone_enable_type" "0" "sensitivity" "50""#);
+    near(rig.hold(PadInput { right: [1.0, 0.0], ..Default::default() }, 2).right[0], 0.5);
+}
+
+#[test]
+fn a_trigger_pull_dampens_the_mouse() {
+    // Right trigger, soft pull only, three quarters off.
+    let mut rig = on("right_joystick", "joystick_mouse",
+        r#""deadzone_enable_type" "0" "mouse_dampening_trigger" "1" "mouse_trigger_clamp_amount" "75""#);
+    let mut moved = |trigger| {
+        let pad = PadInput { right: [1.0, 0.0], triggers: [0.0, trigger], ..Default::default() };
+        rig.hold(pad, 4).motion[0]
+    };
+    let free = moved(0.0);
+    assert!(free > 1.0);
+    near(moved(0.5) / free, 0.25);
+    near(moved(1.0) / free, 1.0);
+}
+
+#[test]
+fn small_mouse_movements_are_saved_up() {
+    let mut rig = on("right_joystick", "joystick_mouse", r#""deadzone_enable_type" "0" "mouse_move_threshold" "10""#);
+    let out = rig.collect(PadInput { right: [1.0, 0.0], ..Default::default() }, 100);
+    assert!(out.iter().skip(1).any(|o| o.motion[0] == 0.0));
+    assert!(out.iter().all(|o| o.motion[0] == 0.0 || o.motion[0] >= 10.0));
+    let total: f32 = out.iter().map(|o| o.motion[0]).sum();
+    assert!((total - 441.0).abs() < 12.0, "{total}");
+}
+
+#[test]
+fn a_camera_trackpad_steers_by_finger_speed() {
+    let mut rig = on("right_trackpad", "joystick_camera", r#""deadzone_enable_type" "0""#);
+    // Half the speed that holds the stick over.
+    let out = slide(&mut rig, 0.75, 200);
+    assert!((out.right[0] - 0.5).abs() < 0.02, "{:?}", out.right);
+    // Resting, then lifting, leaves the stick in the middle.
+    let still = rig.hold(finger(Some((0.25, 0.5))), 300);
+    assert!(still.right[0].abs() < 0.01);
+    assert_eq!(rig.hold(finger(None), 2).right, [0.0, 0.0]);
+    // A swipe holds the stick over for a moment.
+    let mut rig = on("right_trackpad", "joystick_camera", r#""deadzone_enable_type" "0" "swipe_duration" "2""#);
+    slide(&mut rig, 3.0, 100);
+    near(rig.hold(finger(None), 80).right[0], 1.0);
+    assert_eq!(rig.hold(finger(None), 40).right, [0.0, 0.0]);
+    // Smoothed, it springs back.
+    let mut rig = on("right_trackpad", "joystick_camera", r#""deadzone_enable_type" "0" "joystick_smoothing" "1""#);
+    slide(&mut rig, 1.5, 200);
+    let after = rig.hold(finger(None), 50).right[0];
+    assert!(after > 0.3 && after < 0.8, "{after}");
+    assert_eq!(rig.hold(finger(None), 1000).right, [0.0, 0.0]);
+}
+
+#[test]
+fn a_trackball_rolls_on_after_the_lift() {
+    let roll = |settings: &str| {
+        let mut rig = on("right_trackpad", "absolute_mouse", settings);
+        slide(&mut rig, 1.0, 200);
+        rig.collect(finger(None), 3000).iter().map(|o| o.motion[0]).sum::<f32>()
+    };
+    assert_eq!(roll(""), 0.0);
+    let (low, high) = (roll(r#""trackball" "1" "friction" "1""#), roll(r#""trackball" "1" "friction" "3""#));
+    assert!(low > 2.0 * high && high > 50.0, "{low} {high}");
+    assert_eq!(roll(r#""trackball" "1" "friction" "0""#), 0.0);
+}
+
+#[test]
+fn adaptive_centering_counts_from_where_the_finger_lands() {
+    let mut rig = on("right_trackpad", "joystick_move",
+        r#""deadzone_enable_type" "0" "adaptive_centering" "1" "virtual_stick_throw" "16384""#);
+    assert_eq!(rig.hold(finger(Some((0.6, 0.5))), 4).right, [0.0, 0.0]);
+    // A tenth of the pad is a fifth of its radius, and half a radius is all the way.
+    near(rig.hold(finger(Some((0.7, 0.5))), 4).right[0], 0.4);
+    assert_eq!(rig.hold(finger(None), 4).right, [0.0, 0.0]);
+}
+
+#[test]
+fn commands_that_move_the_mouse() {
+    let bind = |command: &str| Rig::new(&buttons(&format!(
+        r#""button_a" {{ "activators" {{ "Full_Press" {{ "bindings" {{ "binding" "controller_action {command}" }} }} }} }}"#)));
+    let presses = |rig: &mut Rig, ms| {
+        let out = rig.collect(PadInput { buttons: A, ..Default::default() }, ms);
+        rig.press(0, 20);
+        out
+    };
+    let total = |out: &[PadOutput]| out.iter().fold([0.0, 0.0], |a, o| [a[0] + o.motion[0], a[1] + o.motion[1]]);
+
+    let mut rig = bind("MOUSE_POSITION 16384 8192 0, , ");
+    assert!(rig.engine.layout().uses_pointer_position());
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    let out = presses(&mut rig, 100);
+    let places: Vec<_> = out.iter().filter_map(|o| o.pointer).collect();
+    assert_eq!(places.len(), 1);
+    near(places[0][0], 0.5);
+    near(places[0][1], 0.25);
+    assert_eq!(bind("MOUSE_POSITION 1 1 1").engine.layout().unsupported().count(), 1);
+
+    let mut rig = bind("mouse_delta 72 -3");
+    assert_eq!(total(&presses(&mut rig, 100)), [72.0, -3.0]);
+
+    // Down as far as it goes, then back to the horizon after the wait.
+    let mut rig = bind("camera_reset 180 66 90, , ");
+    let out = presses(&mut rig, 200);
+    // 180 and 90 degrees at Steam's 6545 dots a turn.
+    assert!((out[0].motion[1] - 3272.0).abs() <= 1.0);
+    assert_eq!(out.iter().position(|o| o.motion[1] < 0.0), Some(15));
+    assert!((total(&out)[1] - 1636.0).abs() <= 2.0);
+
+    // A full turn over half a second.
+    let mut rig = bind("dots_per_360_calibration_spin 360 500");
+    let out = rig.collect(PadInput { buttons: A, ..Default::default() }, 100);
+    assert!((total(&out)[0] - 6545.0 * 0.196).abs() < 30.0);
+    assert!((total(&rig.collect(PadInput::default(), 500))[0] + total(&out)[0] - 6545.0).abs() < 100.0);
+
+    // Turns to where the left stick points: a quarter turn for a push right.
+    let mut rig = bind("turn_to_face_direction joystick 75, , ");
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    assert!(rig.engine.layout().uses_keyboard_or_mouse());
+    let out = rig.collect(PadInput { buttons: A, left: [1.0, 0.0], ..Default::default() }, 200);
+    assert!((total(&out)[0] - 6545.0 / 4.0).abs() <= 2.0);
+    rig.press(0, 20);
+    assert_eq!(total(&presses(&mut rig, 100)), [0.0, 0.0]);
+    assert_eq!(bind("turn_to_face_direction joystick 75 1").engine.layout().unsupported().count(), 1);
+
+    let mut rig = bind("set_led 0 64 255 100 100 2, , ");
+    assert_eq!(presses(&mut rig, 20)[0].led, Some([0, 64, 255]));
+    assert_eq!(presses(&mut bind("toggle_rumble"), 20)[0].commands, [System::ToggleRumble]);
+}
+
+#[test]
+fn a_mouse_region_holds_the_pointer_where_the_stick_is() {
+    let mut rig = on("right_joystick", "mouse_region",
+        r#""deadzone_enable_type" "0" "position_x" "25" "position_y" "25" "scale" "20""#);
+    assert!(rig.engine.layout().uses_pointer_position());
+    assert_eq!(rig.engine.layout().unsupported().count(), 0);
+    let stick = |x, y| PadInput { right: [x, y], ..Default::default() };
+    assert_eq!(rig.hold(stick(0.0, 0.0), 4).pointer, None);
+    let up = rig.hold(stick(0.0, 1.0), 4).pointer.unwrap();
+    near(up[0], 0.25);
+    // The height is counted from the bottom, and size 20 reaches 0.255 of it.
+    near(up[1], 0.75 - 0.255);
+    let right = rig.hold(stick(1.0, 0.0), 4).pointer.unwrap();
+    near(right[0], 0.25 + 0.255 * 9.0 / 16.0);
+    // Let go, the pointer goes back to the middle once and is then left alone.
+    let out = rig.collect(stick(0.0, 0.0), 8);
+    assert_eq!(out[0].pointer, Some([0.25, 0.75]));
+    assert_eq!(out[1].pointer, None);
+}
+
+#[test]
+fn triggers_follow_steams_own_curves() {
+    let at = |settings: &str, travel: f32| {
+        let mut rig = on("left_trigger", "trigger", settings);
+        rig.hold(PadInput { triggers: [travel, 0.0], ..Default::default() }, 2).triggers[0]
+    };
+    // Input and what Steam's pad showed for it.
+    for (curve, input, output) in [
+        ("", 0.5, 0.506),
+        (r#""curve_exponent" "1""#, 0.2, 0.565),
+        (r#""curve_exponent" "2""#, 0.5, 0.341),
+        (r#""curve_exponent" "3""#, 0.7, 0.506),
+        (r#""curve_exponent" "4""#, 0.8, 0.50),
+        (r#""curve_exponent" "5" "custom_curve_exponent" "150""#, 0.5, 0.906),
+        (r#""curve_exponent" "5" "custom_curve_exponent" "290""#, 0.3, 0.714),
+    ] {
+        let got = at(curve, input);
+        assert!((got - output).abs() < 0.04, "{curve} at {input}: {got}, Steam {output}");
+    }
+}
+
+#[test]
+fn a_trigger_with_no_style_lets_go_as_the_pull_eases() {
+    let held = |style: &str, eased: f32| {
+        let mut rig = Rig::new(&format!(r#""controller_mappings" {{ "group" {{ "id" "0" "mode" "trigger" "inputs" {{
+                "edge" {{ "activators" {{ "Full_Press" {{ "bindings" {{ "binding" "xinput_button A" }} }} }} }} }}
+                "settings" {{ {style} "output_trigger" "0" }} }}
+            "preset" {{ "id" "0" "name" "Default" "group_source_bindings" {{ "0" "left_trigger active" }} }} }}"#));
+        let trigger = |value| PadInput { triggers: [value, 0.0], ..Default::default() };
+        rig.hold(trigger(1.0), 20);
+        rig.hold(trigger(eased), 20).buttons & A != 0
+    };
+    assert!(held("", 0.97));
+    assert!(!held("", 0.94));
+    assert!(held(r#""adaptive_threshold" "1""#, 0.89));
+    assert!(!held(r#""adaptive_threshold" "1""#, 0.85));
+    assert!(held(r#""adaptive_threshold" "0""#, 0.5));
+}
+
+#[test]
+fn a_stick_moves_the_mouse_as_fast_as_steam_does() {
+    let second = |settings: &str, x: f32| {
+        let mut rig = on("right_joystick", "joystick_mouse", &format!(r#""deadzone_enable_type" "0" {settings}"#));
+        rig.collect(PadInput { right: [x, 0.0], ..Default::default() }, 1000).iter().map(|o| o.motion[0]).sum::<f32>()
+    };
+    // The first step has no time behind it yet.
+    assert!((second("", 1.0) - 4500.0).abs() < 15.0);
+    assert!((second("", 0.5) - 1591.0).abs() < 15.0);
+    assert!((second(r#""sensitivity" "200""#, 1.0) - 3280.0).abs() < 15.0);
+    // Dampening that names no amount leaves a stick's mouse alone.
+    let mut rig = on("right_joystick", "joystick_mouse", r#""deadzone_enable_type" "0" "mouse_dampening_trigger" "1""#);
+    let pulled = PadInput { right: [1.0, 0.0], triggers: [0.0, 0.5], ..Default::default() };
+    near(rig.hold(pulled, 4).motion[0], 9.0);
 }

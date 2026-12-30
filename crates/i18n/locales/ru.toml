@@ -1,6 +1,10 @@
 # Russian translation. Key = English text used in the code, value = Russian.
 # Keep `{placeholders}` unchanged.
 
+"Press" = "Нажатие"
+"Layer" = "Слой"
+"Click" = "Нажатию"
+"Both" = "Обе"
 # --- Sign in ---
 "Sign in" = "Войти"
 "Signing in…" = "Входим…"
@@ -2089,6 +2093,15 @@
 "Allow games and input tests to trigger controller vibration motors." = "Разрешить играм и проверке ввода включать вибромоторы контроллера."
 "Use Nintendo button layout" = "Раскладка кнопок Nintendo"
 "Swap A/B and X/Y face buttons to match Nintendo Switch controller labels." = "Поменять местами кнопки A/B и X/Y в соответствии с контроллером Nintendo Switch."
+"From your Steam install" = "Из установленного Steam"
+"Use Steam's controller settings" = "Использовать настройки контроллера из Steam"
+"Layouts, response curves, deadzones and vibration from Steam apply to your games. A layout you pick in Water comes first." = "Раскладки, кривые отклика, мёртвые зоны и вибрация из Steam применяются к вашим играм. Раскладка, выбранная в Water, важнее."
+"Left deadzone {n}" = "Мёртвая зона слева {n}"
+"Right deadzone {n}" = "Мёртвая зона справа {n}"
+"Vibration on" = "Вибрация включена"
+"Vibration off" = "Вибрация выключена"
+"Nintendo button layout" = "Раскладка кнопок Nintendo"
+"Game layouts: {n}" = "Раскладки для игр: {n}"
 "Slot {n}" = "Слот {n}"
 "Standby" = "Ожидание"
 "Wired" = "Проводной"
@@ -2423,6 +2436,9 @@
 "Show the overlay in games" = "Показывать оверлей в играх"
 "Shows how many frames per second the game draws, in a corner of the screen." = "Показывает в углу экрана, сколько кадров в секунду рисует игра."
 "Space" = "Пробел"
+"Shift" = "Shift"
+"Backspace" = "Удалить"
+"Enter" = "Ввод"
 "Speed limit" = "Ограничение скорости"
 "Start SteamInRust in Big Picture" = "Запускать SteamInRust в Big Picture"
 "Steam Cloud" = "Steam Cloud"
