@@ -657,6 +657,8 @@ enum Action {
     CameraReset { dip: f32, level: f32 },
     /// Turn the camera by so many degrees over a time.
     Spin { degrees: f32, time: Duration },
+    /// Turn the camera to face the way `from` points, over a time.
+    Face { from: Source, time: Duration },
     Light([u8; 3]),
 }
 
@@ -974,6 +976,13 @@ impl References<'_> {
                     "show_keyboard" => Ok(Action::System(System::Keyboard)),
                     "quit_application" => Ok(Action::System(System::QuitGame)),
                     "toggle_rumble" => Ok(Action::System(System::ToggleRumble)),
+                    // The input it points with, then the turn's length. A third word
+                    // would keep the last direction while the input rests.
+                    "turn_to_face_direction" => {
+                        let from = Source::parse(second).ok_or_else(unsupported)?;
+                        let ms = words.next().and_then(|ms| ms.parse().ok()).unwrap_or(FACE_TIME);
+                        Ok(Action::Face { from, time: millis(ms) })
+                    }
                     _ if let Some(action) = argument_action(&first, raw) => Ok(action),
                     "change_preset" if number == CHANGE_PRESET_NEXT => Ok(Action::NextSet),
                     "change_preset" if number == CHANGE_PRESET_PREVIOUS => Ok(Action::PreviousSet),
@@ -1001,6 +1010,9 @@ impl References<'_> {
                 Ok(action) => {
                     if matches!(action, Action::MoveTo { returns: true, .. }) {
                         unsupported.insert("returning the cursor after moving it".into());
+                    }
+                    if matches!(action, Action::Face { .. }) && keeps_direction(command) {
+                        unsupported.insert("keeping the last direction while the input rests".into());
                     }
                     actions.push(action);
                 }
@@ -1031,10 +1043,20 @@ fn label(input: &Obj) -> String {
     fallback
 }
 
+/// Whether `controller_action turn_to_face_direction <input> <ms> <1>` asks to
+/// keep the last direction.
+fn keeps_direction(command: &str) -> bool {
+    let words = command.split(',').next().unwrap_or_default();
+    words.split_whitespace().nth(4).is_some_and(|word| word != "0")
+}
+
+fn millis(ms: f32) -> Duration {
+    Duration::from_millis(ms.max(0.0) as u64).min(LONGEST_TURN)
+}
+
 /// Commands that come with numbers: `controller_action <name> <numbers...>`.
 fn argument_action(name: &str, raw: &str) -> Option<Action> {
     let numbers: Vec<f32> = raw.split_whitespace().skip(2).map_while(|word| word.parse().ok()).collect();
-    let millis = |ms: f32| Duration::from_millis(ms.max(0.0) as u64).min(LONGEST_TURN);
     Some(match (name, numbers.as_slice()) {
         // Across and down as parts of 32767, then whether to go back.
         ("mouse_position", &[x, y, ref rest @ ..]) => Action::MoveTo {
@@ -1044,7 +1066,7 @@ fn argument_action(name: &str, raw: &str) -> Option<Action> {
         ("mouse_delta", &[x, y, ..]) => Action::MoveBy([x, y]),
         // Down angle, a number that didn't change the pause when measured, back angle.
         ("camera_reset", &[dip, _, level, ..]) => Action::CameraReset { dip, level },
-        // The angle and the time it takes. The order is assumed from Steam's screen.
+        // The angle and the time it takes.
         ("dots_per_360_calibration_spin", &[degrees, ms, ..]) => Action::Spin { degrees, time: millis(ms) },
         // Red, green, blue, brightness, saturation and which kind of colour.
         ("set_led", &[red, green, blue, brightness, saturation, kind]) if kind != 0.0 => {
@@ -1191,7 +1213,8 @@ impl Layout {
     pub fn uses_keyboard_or_mouse(&self) -> bool {
         self.bindings.iter().flatten().flat_map(|a| &a.actions)
             .any(|a| matches!(a, Action::Key(_) | Action::Mouse(_) | Action::Wheel(_) | Action::System(System::Keyboard)
-                | Action::MoveTo { .. } | Action::MoveBy(_) | Action::CameraReset { .. } | Action::Spin { .. }))
+                | Action::MoveTo { .. } | Action::MoveBy(_) | Action::CameraReset { .. } | Action::Spin { .. }
+                | Action::Face { .. }))
             || self.analog_overrides.iter().any(|(_, a)| a.moves_mouse())
             || self.uses().iter().any(|&(source, group)| self.analog(source, group, &self.groups[group].settings).moves_mouse())
     }
@@ -1458,6 +1481,9 @@ impl Pull {
 /// turn, the front angle of "forward only" and the release dampening speed, as
 /// Steam's screen shows them.
 const FLICK_DOTS: f32 = 6545.0;
+/// How long "turn camera to face direction" takes unless the command says, as
+/// Steam's screen has it.
+const FACE_TIME: f32 = 75.0;
 const FRONT_ANGLE: f32 = 7.0;
 const DAMPENING_SPEED: f32 = 2.5;
 /// How long the speed of a stick coming back is measured over, so that a
@@ -2289,6 +2315,24 @@ impl Turn {
     }
 }
 
+/// The angle `from` points at, clockwise from straight ahead, unless it rests
+/// within its deadzone.
+fn facing(pad: &PadInput, preferences: Preferences, from: Source, response: Option<Response>) -> Option<f32> {
+    let [x, y] = if from == Source::Diamond {
+        let bit = |control: Control| f32::from(u8::from(pad.buttons & control.button() != 0));
+        [bit(Control::B) - bit(Control::X), bit(Control::Y) - bit(Control::A)]
+    } else {
+        pad.vector(from)
+    };
+    let preference = match from {
+        Source::LeftStick => preferences.left_deadzone,
+        Source::RightStick => preferences.right_deadzone,
+        _ => 0.0,
+    };
+    let rest = response.map_or(preference, |r| r.radii(preference).0);
+    (x.hypot(y) > rest).then(|| x.atan2(y).to_degrees())
+}
+
 // ------------------------------------------------------------------ engine
 
 /// One source as the current action set, layers and mode shifts have it.
@@ -2490,6 +2534,12 @@ impl Engine {
                 },
                 &Action::Spin { degrees, time } => if fired {
                     turns.push(Turn::new(now, time, [degrees * dots, 0.0]));
+                },
+                &Action::Face { from, time } => if fired {
+                    let inner = self.view.get(&from).map(|view| Response::from_settings(&view.settings));
+                    if let Some(degrees) = facing(pad, *preferences, from, inner) {
+                        turns.push(Turn::new(now, time, [degrees * dots, 0.0]));
+                    }
                 },
                 &Action::Light(colour) => if fired { out.led = Some(colour) },
                 Action::System(command) => {
