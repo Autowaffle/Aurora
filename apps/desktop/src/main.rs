@@ -25,14 +25,17 @@ mod tray;
 mod tray_linux;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
+#[cfg(target_os = "linux")]
+mod wayland_icon;
 
-/// Wayland matches windows to a desktop entry by app ID. X11 uses the icon pixels.
-fn water_viewport() -> egui::ViewportBuilder {
+fn water_icon() -> &'static std::sync::Arc<egui::IconData> {
     use std::sync::{Arc, OnceLock};
     static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
-    egui::ViewportBuilder::default()
-        .with_app_id(local::APP_ID)
-        .with_icon(ICON.get_or_init(|| Arc::new(ui::brand::window_icon(256))).clone())
+    ICON.get_or_init(|| Arc::new(ui::brand::window_icon(256)))
+}
+
+fn water_viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default().with_app_id(local::APP_ID).with_icon(water_icon().clone())
 }
 
 fn main() -> eframe::Result {

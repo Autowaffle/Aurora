@@ -1,4 +1,4 @@
-//! Bringing the main window back on Wayland.
+//! Wayland activation and taskbar icons share winit’s display connection.
 //!
 //! winit can't hide, un-minimize or focus a window on Wayland: the compositor
 //! only raises a window for an XDG activation token, and the tray host (GNOME's
@@ -16,7 +16,8 @@ use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActiva
 
 pub struct Activator {
     conn: Connection,
-    activation: XdgActivationV1,
+    activation: Option<XdgActivationV1>,
+    icon: Option<crate::wayland_icon::WindowIcon>,
     _queue: EventQueue<State>,
 }
 
@@ -31,7 +32,7 @@ impl Dispatch<XdgActivationV1, ()> for State {
 }
 
 impl Activator {
-    /// Bind xdg-activation on the display connection shared with winit.
+    /// Bind the supported window protocols once per display.
     pub fn new(display: &impl raw_window_handle::HasDisplayHandle) -> Option<Self> {
         use raw_window_handle::RawDisplayHandle;
         let RawDisplayHandle::Wayland(d) = display.display_handle().ok()?.as_raw() else {
@@ -39,21 +40,30 @@ impl Activator {
         };
         // SAFETY: winit owns the display for the lifetime of the app, including
         // while its root window is detached. This backend does not own the display.
-        unsafe { Self::from_display(d.display.as_ptr()) }.map_err(|e| tracing::warn!("Wayland activation unavailable: {e}")).ok()
+        unsafe { Self::from_display(d.display.as_ptr()) }.map_err(|e| tracing::warn!("Wayland activation and taskbar icon unavailable: {e}")).ok()
     }
 
     unsafe fn from_display(display: *mut c_void) -> Result<Self, String> {
         let backend = unsafe { Backend::from_foreign_display(display.cast()) };
         let conn = Connection::from_backend(backend);
         let (globals, queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
-        let activation: XdgActivationV1 = globals.bind(&queue.handle(), 1..=1, ()).map_err(|e| e.to_string())?;
-        Ok(Self { conn, activation, _queue: queue })
+        // The two protocols are optional and independent.
+        let activation = globals.bind(&queue.handle(), 1..=1, ()).ok();
+        let icon = crate::wayland_icon::WindowIcon::new(&globals, &queue.handle());
+        Ok(Self { conn, activation, icon, _queue: queue })
+    }
+
+    pub fn update_icon(&mut self, frame: &eframe::Frame) {
+        if let (Some(icon), Some(window)) = (&mut self.icon, frame.winit_window()) {
+            icon.apply(&self.conn, window);
+        }
     }
 
     /// Ask the compositor to raise (and un-minimize) the window.
     pub fn activate(&self, frame: &eframe::Frame, token: &str) {
         use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
+        let Some(activation) = &self.activation else { return };
         let Ok(handle) = frame.window_handle() else {
             return;
         };
@@ -67,7 +77,7 @@ impl Activator {
         let Ok(surface) = WlSurface::from_id(&self.conn, id) else {
             return;
         };
-        self.activation.activate(token.to_owned(), &surface);
+        activation.activate(token.to_owned(), &surface);
         if let Err(e) = self.conn.flush() {
             tracing::warn!("Wayland activation failed: {e}");
         }
