@@ -771,6 +771,14 @@ static SNAPSHOT: OnceLock<Mutex<DetectionSnapshot>> = OnceLock::new();
 static SUMMARY: OnceLock<Mutex<ConnectedPadSummary>> = OnceLock::new();
 static UI_LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FORCE_RESCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GAME_INPUT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While the in-game overlay is open, the controllers Water translates do
+/// nothing in the game, as with Steam's overlay.
+pub fn hold_game_input(held: bool) {
+    GAME_INPUT_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+}
+
 static TEST_RUMBLE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LAUNCHER_SUB: OnceLock<Mutex<Option<std::sync::mpsc::Sender<LauncherPadFrame>>>> = OnceLock::new();
 static VPAD_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1043,6 +1051,8 @@ mod platform {
         mapping: Option<String>,
         has_gyro: bool,
         vpad: Option<crate::vpad::VirtualXboxPad>,
+        /// The game is getting nothing from this pad.
+        muted: bool,
     }
 
     fn read_loop() {
@@ -1237,7 +1247,7 @@ mod platform {
                         vendor,
                         product
                     );
-                    pads.push(SdlPad { id, gp, name, family, vendor, product, mapping, has_gyro, vpad: None });
+                    pads.push(SdlPad { id, gp, name, family, vendor, product, mapping, has_gyro, vpad: None, muted: false });
                 }
             }
             let cfg = settings();
@@ -1332,7 +1342,13 @@ mod platform {
                             family: o.family.slot_family(),
                             ..Default::default()
                         };
-                        let calibrated = cal.apply_to_state(raw_state);
+                        let mut calibrated = cal.apply_to_state(raw_state);
+                        // After the overlay closes, the button that closed it
+                        // has to be let go before the game hears anything.
+                        o.muted = super::GAME_INPUT_HELD.load(Ordering::Relaxed) || (o.muted && buttons & !super::shm::GUIDE != 0);
+                        if o.muted {
+                            calibrated = State { buttons: calibrated.buttons & super::shm::GUIDE, ..Default::default() };
+                        }
                         let _ = vp.update(crate::vpad::VirtualPadState {
                             buttons: calibrated.buttons,
                             lx: calibrated.lx,

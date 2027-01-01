@@ -379,6 +379,7 @@ impl Overlay {
             st.cancel_placement();
         }
         self.ingame = None;
+        controllers_in_overlay(false);
         self.open = false;
         self.suspended = false;
         self.fps = None;
@@ -725,6 +726,44 @@ mod linux_tests {
     }
 }
 
+/// The controller's back button: a text box or menu, then the window the
+/// highlight or pointer is on, then the overlay.
+fn back(app: &mut SteamApp, s: &mut crate::ingame::Session) {
+    let Some(layer) = s.back() else { return };
+    let windows = [Win::Overview, Win::Achievements, Win::Friends, Win::Chat, Win::Notes, Win::Community, Win::Screenshots, Win::Controller, Win::Pages];
+    match windows.into_iter().find(|win| layer.id == window_id(*win)) {
+        Some(win) => app.overlay.win_mut(win).open = false,
+        None => s.escape(),
+    }
+}
+
+fn window_id(win: Win) -> egui::Id {
+    egui::Id::unique(("ov-window", win as u8))
+}
+
+/// While the overlay is open the controllers work it, not the game.
+fn controllers_in_overlay(open: bool) {
+    client::hold_game_input(open);
+    crate::bigpicture::overlay_open(open);
+}
+
+/// Open or close the overlay from the controller, in a game that draws it
+/// itself. The game doesn't pass the button on, so it comes from Water's own
+/// controller reader.
+pub fn guide_toggle(app: &mut SteamApp, ctx: &egui::Context) {
+    if app.overlay.ingame.is_none() || !(app.overlay.enabled && app.prefs.overlay_enabled) {
+        return;
+    }
+    app.overlay.open = !app.overlay.open;
+    if app.overlay.open {
+        // No window to focus: the game keeps focus.
+        app.overlay.focused = true;
+        app.overlay.game_window = 0;
+        app.overlay.suspended = false;
+    }
+    repaint_fallback(ctx);
+}
+
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Always drain completed background screenshot saves even if the game has
@@ -777,6 +816,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     if !res.alive {
         tracing::info!("in-game overlay connection closed");
         app.overlay.ingame = None;
+        controllers_in_overlay(false);
         app.overlay.open = false;
         app.overlay.fps = None;
         app.overlay.checked = None;
@@ -852,6 +892,9 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let fps_visible = app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some();
     let has_toasts = !app.toasts.is_empty();
     let draw = active || app.overlay.any_pinned() || fps_visible || has_toasts || app.overlay.achievement_notifications.visible();
+    if s.back_pressed() && active {
+        back(app, &mut s);
+    }
     let mut close = false;
     s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active));
     if !app.overlay.pending_steam_links.is_empty() {
@@ -861,6 +904,7 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
         app.overlay.open = false;
     }
     s.set_open(app.overlay.open);
+    controllers_in_overlay(app.overlay.open);
     app.overlay.ingame = Some(s);
 }
 
@@ -1522,7 +1566,7 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     let opacity = if active { 1.0 } else { s.opacity };
     let (mut close, mut pin, mut level) = (false, false, s.opacity);
     egui::Window::new(title)
-        .id(egui::Id::unique(("ov-window", win as u8)))
+        .id(window_id(win))
         .title_bar(false)
         .frame(window_frame(t, opacity))
         .default_pos(pos)
@@ -1933,6 +1977,10 @@ fn chat_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut
 /// Draw a crisp software arrow cursor inside the in-game overlay so games that
 /// hide the OS/X11 cursor (like Helldivers 2) still show a visible pointer.
 fn software_cursor(ctx: &egui::Context) {
+    // A controller's highlight stands in for the pointer.
+    if ctx.data(|d| d.get_temp(crate::ingame::highlight_flag())).unwrap_or(false) {
+        return;
+    }
     let Some(p) = ctx.pointer_hover_pos() else { return };
     let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("ov-soft-cursor"));
     let painter = ctx.layer_painter(layer);
@@ -2161,8 +2209,8 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
     );
 
     if open_settings {
-        actions.push(Action::Navigate { page: "settings".into(), arg: Some(format!("controller:{app_id}")) });
-        app.overlay.close();
+        // The overlay shows the page itself, so it has to stay open.
+        actions.push(Action::Navigate { page: "settings".into(), arg: Some(format!("controller:{app_id}:edit")) });
     }
 }
 
