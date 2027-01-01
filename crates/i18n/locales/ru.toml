@@ -122,6 +122,13 @@
 
 # --- Library ---
 "Library home" = "Главная библиотеки"
+"1 game · {size}" = "1 игра · {size}"
+"Now" = "Сейчас"
+"More links" = "Другие ссылки"
+"1 day ago" = "1 день назад"
+"1 month ago" = "1 месяц назад"
+"1 year ago" = "1 год назад"
+"{n} s ago" = "{n} с назад"
 "Search games" = "Поиск игр"
 "All" = "Все"
 "Installed" = "Установлены"

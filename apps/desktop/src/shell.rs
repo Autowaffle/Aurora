@@ -12,6 +12,8 @@ use ui::{Theme, icons, widgets as w};
 /// Header height: a 56 px bar holding 36 px controls.
 const TOP_BAR: f32 = 56.0;
 const CTRL: f32 = w::CONTROL_LG;
+/// Leave enough space for the library sidebar, game controls and store filters.
+const DOCK_FRIENDS_WIDTH: f32 = 1200.0;
 
 #[allow(dead_code)]
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -58,7 +60,7 @@ pub fn show_with_theme(
         .frame(egui::Frame::new().fill(t.chrome).corner_radius(bot_round).inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| status_bar(app, ui, &t));
 
-    if app.prefs.friends_open && app.prefs.page != "community" {
+    if rect_can_dock(ui) && app.prefs.friends_open && app.prefs.page != "community" {
         egui::Panel::right("friends")
             .exact_size(290.0)
             .resizable(false)
@@ -151,6 +153,10 @@ pub(crate) fn show_active_page(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actio
     }
 }
 
+fn rect_can_dock(ui: &Ui) -> bool {
+    ui.ctx().content_rect().width() >= DOCK_FRIENDS_WIDTH
+}
+
 fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
     let rect = ui.max_rect();
     // Empty parts of the bar move the window (we draw our own title bar).
@@ -163,9 +169,15 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
 
         let pages = app.registry.pages();
         let current = app.prefs.page.clone();
+        let compact = rect.width() < 960.0;
         for p in pages.iter().filter(|p| p.placement == Placement::Main) {
             let icon = (!p.icon.is_empty()).then_some(p.icon.as_str());
-            let tab = w::nav_tab_icon(ui, t, icon, &i18n::tr_dyn(&p.title), current == p.id, TOP_BAR);
+            let title = i18n::tr_dyn(&p.title);
+            let tab = if compact && icon.is_some() {
+                w::nav_tab_icon(ui, t, icon, "", current == p.id, TOP_BAR).on_hover_text(&title)
+            } else {
+                w::nav_tab_icon(ui, t, icon, &title, current == p.id, TOP_BAR)
+            };
             if tab.clicked() {
                 actions.push(Action::Navigate { page: p.id.clone(), arg: None });
             }
@@ -203,11 +215,23 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
                 app.bigpicture.enter(ui.ctx());
             }
             notifications_button(app, ui, t, actions);
-            let fr = w::icon_button_sized(ui, t, icons::USERS, t!("Friends"), app.prefs.friends_open, unread, CTRL);
-            if fr.clicked() {
-                app.prefs.friends_open = !app.prefs.friends_open;
+            let dock = rect_can_dock(ui) && current != "community";
+            let fr = w::icon_button_sized(ui, t, icons::USERS, t!("Friends"), dock && app.prefs.friends_open, unread, CTRL);
+            if dock {
+                if fr.clicked() {
+                    app.prefs.friends_open = !app.prefs.friends_open;
+                }
+                friends_hover(app, ui, t, &fr, actions);
+            } else {
+                // Narrow windows keep the full page width and the user's dock preference.
+                egui::Popup::from_toggle_button_response(&fr)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .width(300.0)
+                    .show(|ui| {
+                        ui.set_max_height((ui.ctx().content_rect().height() - 110.0).clamp(180.0, 600.0));
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| friends_content(app, ui, t, actions, true));
+                    });
             }
-            friends_hover(app, ui, t, &fr, actions);
         });
     });
 }
@@ -807,8 +831,12 @@ pub(crate) fn wallet_button(ui: &mut Ui, t: &Theme, balance: i64, currency: i32,
     if pending > 0 {
         label = format!("{label}  ·  +{}", model::format_money(pending, currency));
     }
-    let r = ui.add(egui::Button::new(w::text_medium(label, 13.0, t.text)).fill(t.raised).stroke(Stroke::NONE).corner_radius(t.corner_small()).min_size(vec2(0.0, CTRL)));
-    let r = r.on_hover_text(t!("Steam Wallet"));
+    let r = if !rect_can_dock(ui) {
+        w::icon_button_sized(ui, t, icons::COINS, &format!("{} · {label}", t!("Steam Wallet")), false, 0, CTRL)
+    } else {
+        ui.add(egui::Button::new(w::text_medium(label, 13.0, t.text)).fill(t.raised).stroke(Stroke::NONE).corner_radius(t.corner_small()).min_size(vec2(0.0, CTRL)))
+            .on_hover_text(t!("Steam Wallet"))
+    };
     egui::Popup::menu(&r).show(|ui| {
         ui.set_width(300.0);
         // Menus justify their text; the notes read better left-aligned.
@@ -1001,7 +1029,7 @@ pub fn activate_dialog(app: &mut SteamApp, ctx: &egui::Context) {
 fn account_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
     let me = app.state.me().cloned().unwrap_or_default();
     let name = if app.state.persona_name.is_empty() { &app.state.account } else { &app.state.persona_name };
-    let short: String = if name.chars().count() > 16 { name.chars().take(15).chain(std::iter::once('…')).collect() } else { name.clone() };
+    let short: String = if !rect_can_dock(ui) { String::new() } else if name.chars().count() > 16 { name.chars().take(15).chain(std::iter::once('…')).collect() } else { name.clone() };
     let color = status_color(t, &me);
     // Painted as one fixed-size widget so it behaves inside right-to-left layouts.
     // NEVKO's account button: avatar and name in one filled 32 px control,
@@ -1087,20 +1115,19 @@ fn status_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     downloads_control(app, ui, t, bar);
 }
 
-/// Center of the bottom bar, like Steam's "Manage downloads": the game
-/// downloading and a thin progress line, nothing else. Numbers (percent,
-/// queue) are in the tooltip and on the Downloads page.
+/// The same progress value as the game page, including updates and verification.
 pub(crate) fn downloads_control(app: &mut SteamApp, ui: &mut Ui, t: &Theme, bar: Rect) {
-    let active = app.state.downloads.values().find(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned();
+    let active = app.state.downloads.values()
+        .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+        .min_by_key(|d| (d.paused, d.app_id));
     let waiting = app.state.download_queue.iter().filter(|id| active.as_ref().is_none_or(|d| d.app_id != **id)).count();
-    let progress = active.as_ref().map(|d| (d.disk_done as f64 / d.disk_total.max(1) as f64).clamp(0.0, 1.0) as f32);
-    let label = match &active {
-        Some(d) => app.state.app_name(d.app_id).unwrap_or("").to_string(),
-        None => t!("Downloads").to_string(),
-    };
+    let progress = active.map(model::DownloadStatus::fraction);
+    let label = active.and_then(|d| app.state.app_name(d.app_id)).unwrap_or(t!("Downloads")).to_string();
+    let pct = progress.map(|f| format!("{:.0}%", f * 100.0));
     let paused = active.as_ref().is_some_and(|d| d.paused);
     let galley = ui.painter().layout_no_wrap(label, w::font_medium(12.5), egui::Color32::PLACEHOLDER);
-    let width = (galley.size().x + 52.0).clamp(160.0, 340.0);
+    let suffix = if pct.is_some() { 48.0 } else { 0.0 };
+    let width = (galley.size().x + 52.0 + suffix).clamp(160.0, 340.0);
     let rect = Rect::from_center_size(bar.center(), vec2(width, 26.0));
     let resp = ui.interact(rect, ui.scope_id().with("downloads-control"), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
@@ -1112,12 +1139,15 @@ pub(crate) fn downloads_control(app: &mut SteamApp, ui: &mut Ui, t: &Theme, bar:
     let icon_c = if busy && !paused { t.accent } else { t.text_dim };
     let text_c = if busy { w::mix(t.text_dim, t.text, 0.6 + 0.4 * hover) } else { w::mix(t.text_dim, t.text, hover) };
     // Icon and name centered together; long names are cut to fit.
-    let text_w = galley.size().x.min(width - 44.0);
-    let left = rect.center().x - (text_w + 22.0) / 2.0;
+    let text_w = galley.size().x.min(width - 44.0 - suffix);
+    let left = rect.center().x - (text_w + 22.0 + suffix) / 2.0;
     let y = rect.center().y - if busy { 1.5 } else { 0.0 };
     p.text(egui::pos2(left + 7.0, y), Align2::CENTER_CENTER, if paused { "\u{E39E}" } else { icons::DOWNLOAD }, w::font(13.0), icon_c);
     let clip = Rect::from_min_max(egui::pos2(left + 22.0, rect.top()), egui::pos2(left + 22.0 + text_w, rect.bottom()));
     ui.painter_at(clip).galley(egui::pos2(left + 22.0, y - galley.size().y / 2.0), galley, text_c);
+    if let Some(pct) = pct {
+        p.text(egui::pos2(rect.right() - 14.0, y), Align2::RIGHT_CENTER, pct, w::font_semibold(12.5), icon_c);
+    }
     if let Some(f) = progress {
         let track = Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.bottom() - 4.0), vec2(rect.width() - 20.0, 2.0));
         p.rect_filled(track, egui::CornerRadius::same(1), t.raised);
@@ -1228,6 +1258,10 @@ pub fn status_text(state: &client::State, p: &Persona) -> String {
 }
 
 pub(crate) fn friends_drawer(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
+    friends_content(app, ui, t, actions, false);
+}
+
+fn friends_content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, floating: bool) {
     let list = app.state.friend_list();
     let online = list.iter().filter(|p| p.state != PersonaState::Offline).count();
     ui.horizontal(|ui| {
@@ -1235,7 +1269,7 @@ pub(crate) fn friends_drawer(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions
         ui.label(w::text(t!("{n} online", n = online), 13.0, t.text_dim));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
-                app.prefs.friends_open = false;
+                if floating { ui.close(); } else { app.prefs.friends_open = false; }
             }
         });
     });

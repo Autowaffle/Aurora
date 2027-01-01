@@ -1548,9 +1548,13 @@ impl eframe::App for SteamApp {
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
 
-        // Mouse back/forward buttons.
-        let (b, f) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
-        if !big_picture {
+        // Keep Alt+Arrow available to editors and modal controls while focused.
+        if !big_picture && !egui::Popup::is_any_open(&ctx) && ctx.memory(|m| m.top_modal_layer().is_none()) {
+            let keyboard = !ctx.egui_wants_keyboard_input();
+            let (b, f) = ctx.input_mut(|i| (
+                i.pointer.button_pressed(egui::PointerButton::Extra1) || keyboard && i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft),
+                i.pointer.button_pressed(egui::PointerButton::Extra2) || keyboard && i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight),
+            ));
             if b {
                 self.go_back();
             }

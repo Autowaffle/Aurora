@@ -253,6 +253,7 @@ impl Store {
         };
         let before = self.bar_query.clone();
         let r = w::search(ui, t, &mut self.bar_query, t!("Search the store"), width);
+        let r = w::search_shortcut(ui, r);
         let changed = self.bar_query != before;
         if changed {
             self.suggest.sel = None;

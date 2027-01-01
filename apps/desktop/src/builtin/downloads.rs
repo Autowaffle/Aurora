@@ -1,6 +1,4 @@
 //! Downloads: update queue, recently updated games, and download settings.
-//! The transfer engine itself (depot downloader) plugs in here next; until
-//! then the queue shows what Steam has marked as needing an update.
 
 use egui::{Align, Layout, Rect, Sense, Ui, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
@@ -59,8 +57,7 @@ pub struct Downloads {
     /// Downloads we paused because a game started.
     auto_paused: Vec<model::AppId>,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
-    history: std::collections::VecDeque<(u64, u64)>,
-    last_sample: Option<std::time::Instant>,
+    history: std::collections::VecDeque<SpeedSample>,
     /// Queued game being dragged to a new place.
     dragging: Option<model::AppId>,
     /// Order just sent to the engine, shown until the engine reports it.
@@ -68,7 +65,24 @@ pub struct Downloads {
 }
 
 /// Seconds of speed history the graph shows.
-const HISTORY: usize = 120;
+const HISTORY: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Clone, Copy)]
+struct SpeedSample {
+    at: std::time::Instant,
+    network: u64,
+    disk: u64,
+}
+
+fn record(history: &mut std::collections::VecDeque<SpeedSample>, sample: SpeedSample) {
+    if history.back().is_some_and(|last| sample.at.duration_since(last.at).as_secs() == 0) {
+        return;
+    }
+    while history.front().is_some_and(|first| sample.at.duration_since(first.at) > HISTORY) {
+        history.pop_front();
+    }
+    history.push_back(sample);
+}
 
 /// Downloads that are still running (not finished or failed).
 fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus> {
@@ -77,7 +91,7 @@ fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus
 
 impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
-        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, auto_paused: Vec::new(), history: Default::default(), last_sample: None, dragging: None, pending_order: None }
+        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, auto_paused: Vec::new(), history: Default::default(), dragging: None, pending_order: None }
     }
 
     /// Record the current speeds once a second while anything runs; the
@@ -92,18 +106,9 @@ impl Downloads {
         }
         if !any && running(ctx.state).next().is_none() {
             self.history.clear();
-            self.last_sample = None;
             return;
         }
-        let now = std::time::Instant::now();
-        if self.last_sample.is_some_and(|t| now.duration_since(t).as_secs_f32() < 1.0) {
-            return;
-        }
-        self.last_sample = Some(now);
-        self.history.push_back((net, disk));
-        while self.history.len() > HISTORY {
-            self.history.pop_front();
-        }
+        record(&mut self.history, SpeedSample { at: std::time::Instant::now(), network: net, disk });
     }
 }
 
@@ -171,15 +176,19 @@ impl Extension for Downloads {
 
                 // Newer builds the manifest's own state doesn't show.
                 let updates = ctx.with_ext::<super::library::Library, _>("library", |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
+                let updates: std::collections::HashSet<_> = updates.into_iter().map(|update| update.0).collect();
                 // Games already downloading or queued are listed above, not here.
                 let busy = |id: model::AppId| running(ctx.state).any(|d| d.app_id == id) || ctx.state.download_queue.contains(&id);
                 let mut queue: Vec<_> = ctx.local.games.iter()
-                    .filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) || updates.iter().any(|u| u.0 == g.app_id))
+                    .filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) || updates.contains(&g.app_id))
                     .filter(|g| ctx.state.allows_local_update(g.app_id) && !busy(g.app_id))
                     .collect();
                 queue.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
-                w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
-                if queue.is_empty() {
+                if !queue.is_empty() {
+                    w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
+                } else if running(ctx.state).next().is_none() && ctx.state.download_queue.is_empty()
+                    && !ctx.state.downloads.values().any(|d| d.phase == model::DownloadPhase::Failed)
+                {
                     w::card(&t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -206,9 +215,8 @@ impl Extension for Downloads {
 
                 let mut recent: Vec<_> = ctx.local.games.iter().filter(|g| g.last_updated.is_some()).collect();
                 recent.sort_by_key(|g| std::cmp::Reverse(g.last_updated));
-                w::section(ui, &t, t!("Recently updated"), None);
-                if recent.is_empty() {
-                    ui.label(w::text(t!("No games installed on this PC yet."), 13.5, t.text_faint));
+                if !recent.is_empty() {
+                    w::section(ui, &t, t!("Recently updated"), None);
                 }
                 for g in recent.iter().take(12) {
                     let when = g.last_updated.map(ui::ago).unwrap_or_default();
@@ -310,32 +318,42 @@ impl Downloads {
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(184.0, 86.0), Sense::hover());
-                    w::image_or_skeleton(ui, t, r, &art::header(d.app_id), t.corner_small());
+                    let cover = (ui.available_width() * 0.22).clamp(112.0, 200.0);
+                    let (r, link) = ui.allocate_exact_size(vec2(cover, cover * 215.0 / 460.0), Sense::click());
+                    w::image_or_title(ui, t, r, &art::header(d.app_id), &name, t.corner_small());
+                    if link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&name).clicked() {
+                        ctx.navigate("library", Some(d.app_id.to_string()));
+                    }
+                    ui.add_space(8.0);
+                    let width = (ui.available_width() - 100.0).max(80.0);
                     ui.vertical(|ui| {
-                        ui.label(w::text_bold(&name, 17.0, t.text));
+                        ui.set_width(width);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(vec2((width - 65.0).max(1.0), 22.0), Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(w::text_bold(&name, 17.0, t.text)).truncate());
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(w::text_semibold(format!("{:.0}%", d.fraction() * 100.0), 16.0, t.text));
+                            });
+                        });
                         // Downloading / Writing to disk / Checking existing files…
                         ui.label(w::text_semibold(i18n::tr_dyn(d.activity()), 13.5, t.accent));
-                        let width = (ui.available_width() - 120.0).max(80.0);
                         // Like Steam: an update shows only its own size (0 / 6 GB),
                         // a verification how much of the game it has checked.
                         let (done, total) = d.shown();
                         w::progress(ui, t, d.fraction(), width);
-                        let line = if d.verifying() {
-                            format!("{} / {}   ·   {}%", ui::bytes(done), ui::bytes(total), (d.fraction() * 100.0) as u32)
-                        } else {
-                            let left = d.download_total.saturating_sub(d.downloaded);
-                            let eta = if d.speed > 0 && !d.paused { ui::playtime(left / d.speed / 60 + 1) } else { "—".into() };
-                            format!(
-                                "{} / {}   ·   {}   ·   {}   ·   {}",
-                                ui::bytes(done),
-                                ui::bytes(total),
-                                t!("network {rate}", rate = self.rate(d.speed)),
-                                // Disk in MB/s like Steam; network in the unit picked in settings.
-                                t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))),
-                                t!("{time} left", time = eta)
-                            )
-                        };
+                        let mut line = format!("{} / {}", ui::bytes(done), ui::bytes(total));
+                        if !d.verifying() && !d.paused {
+                            let net = t!("network {rate}", rate = self.rate(d.speed));
+                            let disk = t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed)));
+                            line.push_str(&format!("   ·   {net}   ·   {disk}"));
+                            let remaining = d.download_total.saturating_sub(d.downloaded);
+                            if remaining > 0 && d.speed > 0 {
+                                let minutes = remaining.div_ceil(d.speed).div_ceil(60);
+                                line.push_str("   ·   ");
+                                line.push_str(&t!("{time} left", time = ui::playtime(minutes)));
+                            }
+                        }
                         ui.label(w::text(line, 12.5, t.text_dim));
                         notes(ui, t, d);
                     });
@@ -484,18 +502,32 @@ impl Downloads {
         let disk: u64 = active.iter().filter(|d| !d.paused).map(|d| d.disk_speed).sum();
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                w::stat(ui, t, t!("Current speed"), &self.rate(speed));
-                ui.add_space(28.0);
-                w::stat(ui, t, t!("Disk"), &format!("{}/s", ui::bytes(disk)));
-                ui.add_space(28.0);
-                w::stat(ui, t, t!("Installed"), &t!("{n} games · {size}", n = ctx.local.games.len(), size = ui::bytes(total)));
-                ui.add_space(28.0);
-                w::stat(ui, t, t!("Libraries"), &ctx.local.libraries.len().to_string());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let columns = if ui.available_width() >= 680.0 { 4.0 } else { 2.0 };
+                let width = ((ui.available_width() + 12.0) / columns).floor() - 12.0;
+                let installed = if ctx.local.games.len() == 1 {
+                    t!("1 game · {size}", size = ui::bytes(total))
+                } else {
+                    t!("{n} games · {size}", n = ctx.local.games.len(), size = ui::bytes(total))
+                };
+                for (label, value, color) in [
+                    (t!("Current speed"), self.rate(speed), t.accent_text()),
+                    (t!("Disk"), format!("{}/s", ui::bytes(disk)), t.in_game),
+                    (t!("Installed"), installed, t.text),
+                    (t!("Libraries"), ctx.local.libraries.len().to_string(), t.text),
+                ] {
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(w::text_medium(label, 12.0, t.text_dim));
+                        ui.add(egui::Label::new(w::text_bold(value, 17.0, color)).truncate());
+                    });
+                }
             });
             ui.add_space(8.0);
-            // Network speed over the last two minutes (disk speed as a fainter line).
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
+            // Plot only measured time, expanding to the last two minutes.
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), if active.is_empty() { 44.0 } else { 108.0 }), Sense::hover());
             let p = ui.painter_at(rect);
             p.rect_filled(rect, t.corner_small(), t.raised);
             for i in 1..4 {
@@ -510,23 +542,51 @@ impl Downloads {
                 None
             };
             if self.history.len() >= 2 && message.is_none() {
-                let peak = self.history.iter().map(|(n, d)| (*n).max(*d)).max().unwrap_or(0).max(1_000_000) as f32;
-                let inner = rect.shrink2(vec2(0.0, 6.0));
-                let x_of = |i: usize| rect.right() - (self.history.len() - 1 - i) as f32 * rect.width() / (HISTORY - 1) as f32;
-                let y_of = |v: u64| inner.bottom() - inner.height() * (v as f32 / peak);
-                let line = |pick: fn(&(u64, u64)) -> u64| -> Vec<egui::Pos2> {
-                    self.history.iter().enumerate().map(|(i, s)| egui::pos2(x_of(i), y_of(pick(s)))).collect()
+                let peak = self.history.iter().map(|s| s.network.max(s.disk)).max().unwrap_or(0).max(1) as f32;
+                let inner = rect.shrink2(vec2(8.0, 10.0));
+                let start = self.history.front().unwrap().at;
+                let end = self.history.back().unwrap().at;
+                let span = end.duration_since(start).as_secs_f32();
+                let point = |sample: &SpeedSample, rate: u64| {
+                    let fraction = sample.at.duration_since(start).as_secs_f32() / span;
+                    egui::pos2(inner.left() + inner.width() * fraction, inner.bottom() - inner.height() * (rate as f32 / peak))
                 };
-                let net = line(|s| s.0);
-                // Filled area under the network line, one quad per sample.
-                let fill = t.accent.gamma_multiply(0.18);
-                for pair in net.windows(2) {
-                    let (a, b) = (pair[0], pair[1]);
-                    let quad = vec![a, b, egui::pos2(b.x, rect.bottom()), egui::pos2(a.x, rect.bottom())];
-                    p.add(egui::Shape::convex_polygon(quad, fill, egui::Stroke::NONE));
+                let net: Vec<_> = self.history.iter().map(|s| point(s, s.network)).collect();
+                let disk: Vec<_> = self.history.iter().map(|s| point(s, s.disk)).collect();
+                // One gradient mesh instead of a separate polygon per second.
+                let mut area = egui::Mesh::default();
+                for (i, &pos) in net.iter().enumerate() {
+                    area.colored_vertex(pos, t.accent.gamma_multiply(0.29));
+                    area.colored_vertex(egui::pos2(pos.x, rect.bottom()), t.accent.gamma_multiply(0.02));
+                    if i > 0 {
+                        let n = 2 * i as u32;
+                        area.add_triangle(n - 2, n - 1, n);
+                        area.add_triangle(n, n - 1, n + 1);
+                    }
                 }
-                p.add(egui::Shape::line(line(|s| s.1), egui::Stroke::new(1.0, t.text_faint)));
-                p.add(egui::Shape::line(net, egui::Stroke::new(1.5, t.accent)));
+                p.add(area);
+                p.add(egui::Shape::line(disk, egui::Stroke::new(1.5, t.in_game)));
+                p.add(egui::Shape::line(net, egui::Stroke::new(2.0, t.accent)));
+                ui.horizontal(|ui| {
+                    ui.label(w::text(t!("{n} s ago", n = span as u64), 12.0, t.text_faint));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(w::text(t!("Now"), 12.0, t.text_faint));
+                    });
+                });
+                if let Some(pos) = response.hover_pos() {
+                    let sample = self.history.iter().min_by(|a, b| {
+                        let distance = |s| (point(s, 0).x - pos.x).abs();
+                        distance(a).total_cmp(&distance(b))
+                    }).unwrap();
+                    p.vline(point(sample, 0).x, inner.y_range(), egui::Stroke::new(1.0, t.text_dim));
+                    p.circle_filled(point(sample, sample.disk), 4.0, t.in_game);
+                    p.circle_filled(point(sample, sample.network), 4.0, t.accent);
+                    response.on_hover_ui_at_pointer(|ui| {
+                        ui.label(w::text_semibold(t!("{n} s ago", n = end.duration_since(sample.at).as_secs()), 13.0, t.text));
+                        ui.label(w::text(t!("network {rate}", rate = self.rate(sample.network)), 13.0, t.accent_text()));
+                        ui.label(w::text(t!("disk {rate}", rate = format!("{}/s", ui::bytes(sample.disk))), 13.0, t.in_game));
+                    });
+                }
             } else {
                 // Checking files (no transfer yet) shows what it is doing.
                 let text = message.unwrap_or_else(|| active.first().map(|d| i18n::tr_dyn(d.activity()).to_string()).unwrap_or_default());
@@ -750,4 +810,17 @@ fn notes(ui: &mut Ui, t: &Theme, d: &model::DownloadStatus) {
         t!("{n} parts of this game were skipped (your license doesn't include them)", n = d.notes.len())
     };
     ui.label(w::text(format!("{}  {text}", ui::icons::INFO), 12.0, t.text_faint)).on_hover_text(d.notes.join("\n"));
+}
+
+#[test]
+fn graph_samples_once_per_second_and_expires_stale_points() {
+    let start = std::time::Instant::now();
+    let mut history = std::collections::VecDeque::new();
+    for ms in [0, 950, 1000, 120_000, 120_500] {
+        record(&mut history, SpeedSample { at: start + std::time::Duration::from_millis(ms), network: ms, disk: 0 });
+    }
+    assert_eq!(history.iter().map(|s| s.network).collect::<Vec<_>>(), [0, 1000, 120_000]);
+    record(&mut history, SpeedSample { at: start + std::time::Duration::from_secs(250), network: 1, disk: 0 });
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].network, 1);
 }
