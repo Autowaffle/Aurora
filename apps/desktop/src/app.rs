@@ -418,7 +418,6 @@ impl SteamApp {
         client::set_gameplay_downloads(prefs.gameplay_downloads);
         client::set_controller_settings(prefs.controller.clone());
         client::set_app_bindings(prefs.controller_bindings.clone());
-        #[cfg(not(windows))]
         client::shaders::set_precompile(prefs.precompile_shaders);
         let mut registry = crate::builtin::registry(rt.handle().clone(), cc.egui_ctx.clone(), flags.clone(), themes.clone(), library_layout.clone());
         for id in &prefs.disabled {
@@ -518,10 +517,6 @@ impl SteamApp {
         // `--friends` opens the Friends & Chat window right away (for previews).
         if std::env::args().any(|a| a == "--friends") {
             app.friends_window.open = true;
-        }
-        // `--tray-menu` opens the tray menu near the screen corner (previews).
-        if std::env::args().any(|a| a == "--tray-menu") {
-            app.tray.open_menu(egui::pos2(900.0, 700.0));
         }
         if std::env::args().any(|a| a == "--overlay") {
             if demo {
@@ -1221,10 +1216,9 @@ impl SteamApp {
 
     fn handle_tray(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
         use crate::tray::TrayCmd;
-        for event in self.tray.poll(ctx) {
+        for event in self.tray.poll() {
             match event.command {
                 TrayCmd::Show => self.show_window(ctx, frame, event.activation_token),
-                TrayCmd::Menu(..) => {}
                 TrayCmd::Page(page) => {
                     self.show_window(ctx, frame, event.activation_token);
                     actions.push(Action::Navigate { page: page.into(), arg: None });
@@ -1451,11 +1445,6 @@ impl eframe::App for SteamApp {
             ctx.set_zoom_factor(self.prefs.zoom);
             self.applied_zoom = self.prefs.zoom;
         }
-        // Update checks (not in demo/preview runs).
-        if !self.demo {
-            crate::updater::tick(self, &ctx);
-        }
-
         let mut actions = Vec::new();
         {
             let f = *self.flags.lock().unwrap();
@@ -1478,7 +1467,6 @@ impl eframe::App for SteamApp {
             self.prefs.fps_high_contrast = f.fps_high_contrast;
             self.prefs.show_whats_new = f.show_whats_new;
             self.prefs.steam_profile_ui = f.steam_profile_ui;
-            #[cfg(not(windows))]
             {
                 self.prefs.precompile_shaders = client::shaders::precompile();
             }
@@ -1517,7 +1505,7 @@ impl eframe::App for SteamApp {
             crate::friends_window::show(self, &ctx, &mut actions);
             crate::overlay::show(self, &ctx, &mut actions);
             crate::launch_popup::show(self, &ctx);
-            crate::tray::show(self, &ctx);
+            crate::tray::show(self);
             let env = Env {
                 state: &self.state,
                 local: &self.local,
@@ -1719,10 +1707,10 @@ impl eframe::App for SteamApp {
             if !launch_dialog {
                 crate::launch_popup::show(self, &ctx);
             }
-            crate::tray::show(self, &ctx);
+            crate::tray::show(self);
         } else if big_picture {
             crate::bigpicture::show_login(self, ui);
-            crate::tray::show(self, &ctx);
+            crate::tray::show(self);
         } else if signed_in {
             if self.prefs.small_mode {
                 crate::shell::show_small_mode(self, ui, &mut actions);
@@ -1783,10 +1771,10 @@ impl eframe::App for SteamApp {
             if !launch_dialog {
                 crate::launch_popup::show(self, &ctx);
             }
-            crate::tray::show(self, &ctx);
+            crate::tray::show(self);
         } else {
             crate::login::show(self, ui);
-            crate::tray::show(self, &ctx);
+            crate::tray::show(self);
         }
 
         let env = Env {

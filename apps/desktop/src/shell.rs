@@ -904,10 +904,6 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
         if item(ui, icons::PLUGS, t!("Plugins")) {
             actions.push(Action::Navigate { page: "settings".into(), arg: Some("plugins".into()) });
         }
-        // Like Steam's "Check for Steam Client Updates…".
-        if item(ui, icons::REFRESH, t!("Check for Water updates…")) {
-            crate::updater::check(ui.ctx().clone(), true);
-        }
         ui.separator();
         if item(ui, icons::USERS, t!("Switch account…")) {
             app.client.send(Command::LogOut);
@@ -1044,9 +1040,6 @@ fn status_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         if let Some(id) = app.state.playing {
             let name = app.state.app_name(id).unwrap_or("").to_string();
             ui.label(w::text(format!("{}  {}", icons::CONTROLLER, t!("Playing {game}", game = name)), 12.5, t.in_game));
-            if cfg!(windows) {
-                ui.label(w::text(t!("· Shift+Tab opens the overlay"), 12.5, t.text_faint));
-            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = format!("{}  {}", icons::CHATS, t!("Friends & Chat"));

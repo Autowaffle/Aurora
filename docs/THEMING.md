@@ -30,7 +30,6 @@ Water discovers installed themes inside your platform config directory:
 | --- | --- | --- |
 | **Linux** | `~/.config/steaminrust/themes/<id>/` | `~/.config/steaminrust/theme-data/<id>.json` |
 | **macOS** | `~/Library/Application Support/dev.SteamInRust.SteamInRust/themes/<id>/` | `~/Library/Application Support/dev.SteamInRust.SteamInRust/theme-data/<id>.json` |
-| **Windows** | `%APPDATA%\SteamInRust\SteamInRust\config\themes\<id>\` | `%APPDATA%\SteamInRust\SteamInRust\config\theme-data\<id>.json` |
 
 Water retains the existing SteamInRust settings directory. On Linux, `XDG_CONFIG_HOME` overrides `~/.config` when set.
 

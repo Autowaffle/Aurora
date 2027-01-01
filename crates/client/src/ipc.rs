@@ -1,10 +1,8 @@
 //! The app's side of the pipe that games with our steamclient DLL talk to
 //! (see `crates/steamclient`).
 //!
-//! [`Server`] accepts connections on a per-run pipe name (Windows), or on a
-//! loopback TCP port elsewhere: games running with Proton reach it through
-//! Wine's sockets (see `launch::linux`). Every request
-//! carries the token Water gave that launch; known tokens become a
+//! Proton games connect to a loopback TCP port through Wine's sockets.
+//! Every request carries the launch token. Known tokens become a
 //! [`Call`] for the online loop in `session.rs`, which answers from its own
 //! state and the CM connection (helpers below: user stats, storing stats,
 //! rich presence, player counts).
@@ -54,24 +52,12 @@ impl Drop for Server {
 /// Generate `bytes * 2` lowercase hex characters from the OS CSPRNG.
 pub fn os_random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    #[cfg(windows)]
-    {
-        #[link(name = "advapi32")]
-        unsafe extern "system" {
-            fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
-        }
-        let len = u32::try_from(buf.len()).expect("os_random_hex length overflows u32");
-        // SAFETY: RtlGenRandom (`SystemFunction036`) fills `len` bytes with CSPRNG entropy.
-        assert!(unsafe { SystemFunction036(buf.as_mut_ptr(), len) } != 0, "OS CSPRNG unavailable");
-    }
     #[cfg(unix)]
     {
         use std::io::Read;
         let mut f = std::fs::File::open("/dev/urandom").expect("OS CSPRNG unavailable");
         f.read_exact(&mut buf).expect("OS CSPRNG unavailable");
     }
-    #[cfg(not(any(windows, unix)))]
-    compile_error!("os_random_hex requires Windows or Unix OS CSPRNG");
     let mut out = String::with_capacity(bytes * 2);
     for b in buf {
         use std::fmt::Write;
@@ -90,20 +76,9 @@ impl Server {
     pub fn start() -> (Server, mpsc::UnboundedReceiver<Call>) {
         let tokens: Tokens = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
-        // Also the in-game overlay's pipe, which checks the same launch tokens.
-        #[cfg(windows)]
-        let name = format!(r"\\.\pipe\steaminrust-{}-{}", std::process::id(), &random_hex()[..12]);
-        #[cfg(windows)]
-        let task = {
-            let t = tokens.clone();
-            let overlay = crate::ingame::accept(name.clone(), move |token| t.lock().unwrap().get(token).map(|s| s.app_id));
-            let games = accept(name.clone(), tokens.clone(), tx);
-            Some(tokio::spawn(async move { tokio::join!(games, overlay) }).abort_handle())
-        };
         // Loopback only; the launch token keeps other local programs out.
         // A second port takes the in-game overlay's connections; games get
         // both as `tcp:127.0.0.1:<ipc port>/<overlay port>`.
-        #[cfg(not(windows))]
         let (name, task) = {
             let bind = || {
                 std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| {
@@ -150,7 +125,6 @@ impl Server {
     }
 
     /// Loopback TCP port listening for in-game overlay connections (Linux).
-    #[cfg(not(windows))]
     pub fn overlay_port(&self) -> Option<u16> {
         self.name.split_once('/')?.1.parse().ok()
     }
@@ -195,37 +169,7 @@ impl Server {
 
 const MAX_CONCURRENT_IPC: usize = 64;
 
-#[cfg(windows)]
-async fn accept(name: String, tokens: Tokens, tx: mpsc::UnboundedSender<Call>) {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC));
-    let mut first = true;
-    loop {
-        let server = match ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true).create(&name) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("steamclient pipe {name}: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        first = false;
-        if server.connect().await.is_err() {
-            continue;
-        }
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            tracing::warn!("steamclient pipe: too many concurrent connections");
-            continue;
-        };
-        let (tokens, tx) = (tokens.clone(), tx.clone());
-        tokio::spawn(async move {
-            let _permit = permit;
-            serve_one(server, tokens, tx).await;
-        });
-    }
-}
 
-#[cfg(not(windows))]
 async fn accept_tcp(listener: tokio::net::TcpListener, tokens: Tokens, tx: mpsc::UnboundedSender<Call>) {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC));
     loop {

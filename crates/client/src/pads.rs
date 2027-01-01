@@ -1,12 +1,6 @@
-//! Cross-platform controller management, detection, live input testing,
+//! Controller management, detection, live input testing,
 //! calibration, and Steam Input override resolution.
 //!
-//! - **Windows**: reads non-Xbox controllers (PlayStation, Switch, Steam
-//!   Controller, generic DirectInput pads) via dynamically loaded `SDL3.dll`
-//!   while a game with our `steamclient` runs (publishing enabled families
-//!   to shared memory `Local\sir-pads-*` with deadzones/calibration applied),
-//!   and enumerates/tests all controllers (including Xbox via SDL3 or XInput)
-//!   when Settings → Controller is open.
 //! - **Linux**: enumerates/tests controllers via dynamically loaded
 //!   `libSDL3.so.0` when installed, falling back cleanly to kernel
 //!   `/sys/class/input` + `/dev/input/event*` / `/dev/input/js*` when SDL3
@@ -193,29 +187,6 @@ pub fn resolve_steam_input(app_override: u8, global: &FamilyToggles) -> SteamInp
     }
 }
 
-/// Decide whether an SDL-detected controller should be published into Windows
-/// shared memory. Non-Xbox families are always published when enabled; Xbox-
-/// classified controllers backed by native XInput (no HID path) are skipped up
-/// to the number of connected native XInput slots, while third-party HID/BT
-/// controllers that SDL classifies as Xbox (but native XInput misses) still
-/// reach the game without duplicating genuine XInput pads.
-#[cfg(any(windows, test))]
-pub(crate) fn should_publish_to_shm(
-    family: ControllerFamily,
-    has_hid_path: bool,
-    families: &FamilyToggles,
-    real_xinput_count: usize,
-    xbox_skipped: &mut usize,
-) -> bool {
-    if !families.is_enabled(family) {
-        return false;
-    }
-    if family == ControllerFamily::Xbox && !has_hid_path && *xbox_skipped < real_xinput_count {
-        *xbox_skipped += 1;
-        return false;
-    }
-    true
-}
 
 static SETTINGS: OnceLock<Mutex<ControllerSettings>> = OnceLock::new();
 static APP_CONTROLLERS: OnceLock<Mutex<BTreeMap<AppId, u8>>> = OnceLock::new();
@@ -509,47 +480,8 @@ mod sdl_dyn {
     unsafe impl Send for Sdl {}
     unsafe impl Sync for Sdl {}
 
-    #[cfg(windows)]
-    fn load_lib() -> Option<*mut c_void> {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-        }
-        const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
-        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        let mut candidates = vec![exe_dir.join("SDL3.dll")];
-        if cfg!(debug_assertions) {
-            let mut cur = exe_dir.as_path();
-            for _ in 0..4 {
-                candidates.push(cur.join("vendor").join("sdl3").join("SDL3.dll"));
-                let Some(parent) = cur.parent() else { break };
-                cur = parent;
-            }
-        }
-        let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
-            tracing::warn!("controllers: SDL3.dll not found next to the app; falling back to XInput only");
-            return None;
-        };
-        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
-        let m = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-        if m.is_null() {
-            tracing::warn!("controllers: couldn't load {}", path.display());
-            return None;
-        }
-        tracing::info!("controllers: loaded {}", path.display());
-        Some(m)
-    }
 
-    #[cfg(windows)]
-    unsafe fn sym(m: *mut c_void, name: *const c_char) -> *mut c_void {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-        }
-        unsafe { GetProcAddress(m, name) }
-    }
 
-    #[cfg(not(windows))]
     fn load_lib() -> Option<*mut c_void> {
         use std::ffi::CString;
         let mut candidates: Vec<CString> = Vec::new();
@@ -577,7 +509,6 @@ mod sdl_dyn {
         None
     }
 
-    #[cfg(not(windows))]
     unsafe fn sym(m: *mut c_void, name: *const c_char) -> *mut c_void {
         unsafe { libc::dlsym(m, name) }
     }
@@ -750,7 +681,6 @@ mod sdl_dyn {
         (-(v as i32)).clamp(-32768, 32767) as i16
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn trigger_u8(v: i16) -> u8 {
         (v.max(0) as u32 * 255 / 32767) as u8
     }
@@ -905,7 +835,7 @@ fn vpad_include_xbox() -> bool {
 }
 
 /// Start forwarding translated physical controllers to OS virtual Xbox 360 pads
-/// (`uinput` on Linux, optional `ViGEmBus` on Windows) for the duration of a launch.
+/// through Linux uinput for the duration of a launch.
 pub(crate) fn start_virtual_pads(include_xbox: bool) -> bool {
     if !crate::vpad::is_available() {
         return false;
@@ -1062,633 +992,14 @@ pub fn trigger_test_rumble(controller_id: &str) {
     *rumble_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(controller_id.to_string());
 }
 
-#[cfg(not(windows))]
 pub fn start() -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
 pub fn stop() {}
 
-#[cfg(windows)]
-pub use platform::{start, stop};
-#[cfg(windows)]
-pub(crate) use platform::native_xinput_slots;
 
-#[cfg(windows)]
-mod platform {
-    use super::shm::{self, Shared, State};
-    use super::{
-        ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
-        LauncherPadFrame, LauncherPadSample, build_live_input, emit_launcher_frame, has_launcher_subscriber,
-        publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, snapshot_lock, ui_active, vpad_active,
-        vpad_include_xbox,
-    };
-    use std::collections::HashSet;
-    use std::ffi::{c_char, c_void};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
 
-    fn mapping() -> Option<(&'static Shared, &'static str)> {
-        static MAP: OnceLock<Option<shm::Shm>> = OnceLock::new();
-        let shm = MAP
-            .get_or_init(|| {
-                let created = shm::Shm::create();
-                if created.is_none() {
-                    tracing::warn!("controllers: couldn't create the shared memory");
-                }
-                created
-            })
-            .as_ref()?;
-        Some((shm.shared(), shm.name()))
-    }
-
-    static USERS: AtomicUsize = AtomicUsize::new(0);
-    static RUNNING: Mutex<bool> = Mutex::new(false);
-
-    fn reader_needed() -> bool {
-        USERS.load(Ordering::Acquire) != 0 || ui_active() || has_launcher_subscriber() || vpad_active()
-    }
-
-    pub fn ensure_ui_reader() {
-        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        if !*running {
-            if std::thread::Builder::new().name("pads".into()).spawn(move || read_loop(false)).is_ok() {
-                *running = true;
-            }
-        }
-    }
-
-    pub fn start() -> Option<String> {
-        let _sdl = sdl_dyn::sdl()?;
-        let (_, name) = mapping()?;
-        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        USERS.fetch_add(1, Ordering::AcqRel);
-        if !*running {
-            if std::thread::Builder::new().name("pads".into()).spawn(move || read_loop(true)).is_err() {
-                USERS.fetch_sub(1, Ordering::AcqRel);
-                return None;
-            }
-            *running = true;
-        }
-        Some(name.to_string())
-    }
-
-    pub fn stop() {
-        let mut n = USERS.load(Ordering::Acquire);
-        while n > 0 {
-            match USERS.compare_exchange_weak(n, n - 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(now) => n = now,
-            }
-        }
-    }
-
-    struct OpenPad {
-        id: u32,
-        gp: Gp,
-        name: String,
-        family: ControllerFamily,
-        has_hid_path: bool,
-        vendor: u16,
-        product: u16,
-        mapping: Option<String>,
-        has_gyro: bool,
-        last_shm: State,
-        rumble: (u16, u16),
-        rumbled: Instant,
-        vpad: Option<crate::vpad::VirtualXboxPad>,
-    }
-
-    fn read_loop(has_shm_user: bool) {
-        let _ = has_shm_user;
-        let sdl = sdl_dyn::sdl();
-        let shared = mapping().map(|(s, _)| s);
-        if let Some(sdl) = sdl {
-            run_sdl_loop(sdl, shared);
-        } else {
-            run_xinput_ui_loop();
-        }
-    }
-
-    /// Bit i is set when XInputGetState succeeds for player index i.
-    pub(crate) fn native_xinput_slots() -> Option<u8> {
-        type GetState = unsafe extern "system" fn(u32, *mut [u8; 16]) -> u32;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn LoadLibraryW(name: *const u16) -> *mut c_void;
-            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-        }
-        static GET_STATE: OnceLock<Option<GetState>> = OnceLock::new();
-        let get = GET_STATE
-            .get_or_init(|| {
-                for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
-                    let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
-                    let m = unsafe { LoadLibraryW(wide.as_ptr()) };
-                    if m.is_null() {
-                        continue;
-                    }
-                    let g = unsafe { GetProcAddress(m, c"XInputGetState".as_ptr()) };
-                    if !g.is_null() {
-                        return Some(unsafe { std::mem::transmute::<*mut c_void, GetState>(g) });
-                    }
-                }
-                None
-            })
-            .as_ref()?;
-        let mut slots = 0u8;
-        for i in 0..4u32 {
-            let mut buf = [0u8; 16];
-            if unsafe { get(i, &mut buf) } == 0 {
-                slots |= 1 << i;
-            }
-        }
-        Some(slots)
-    }
-
-    fn run_sdl_loop(sdl: &'static Sdl, shared: Option<&'static Shared>) {
-        unsafe {
-            for (k, v) in [
-                (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
-                (c"SDL_JOYSTICK_THREAD", c"1"),
-                (c"SDL_JOYSTICK_HIDAPI_STEAMDECK", c"1"),
-            ] {
-                (sdl.set_hint)(k.as_ptr(), v.as_ptr());
-            }
-        }
-        if !unsafe { (sdl.init)(sdl_dyn::INIT_GAMEPAD) } {
-            let e = sdl_dyn::cstr_lossy(unsafe { (sdl.get_error)() });
-            tracing::warn!("controllers: SDL couldn't start: {e}");
-            run_xinput_ui_loop();
-            return;
-        }
-        unsafe {
-            (sdl.set_joystick_events)(false);
-            (sdl.set_gamepad_events)(false);
-        }
-        sdl_dyn::load_user_mappings(sdl);
-        tracing::info!("controllers: SDL3 unified host reader active (Windows)");
-        let mut pads: Vec<OpenPad> = Vec::new();
-        let mut seen_unmapped: HashSet<u32> = HashSet::new();
-        let mut last_launcher: Option<LauncherPadFrame> = None;
-        let mut scanned: Option<Instant> = None;
-        let mut real_xinput_count = 0usize;
-        loop {
-            if !reader_needed() {
-                let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-                if !reader_needed() {
-                    for o in pads.drain(..) {
-                        drop(o.vpad);
-                        unsafe { (sdl.close)(o.gp) };
-                    }
-                    if let Some(s) = shared {
-                        for slot in &s.slots {
-                            slot.write(None);
-                        }
-                    }
-                    unsafe { (sdl.quit_subsystem)(sdl_dyn::INIT_GAMEPAD) };
-                    *running = false;
-                    tracing::info!("controllers: stopped reading pads");
-                    return;
-                }
-            }
-            if let Some(pump) = sdl.pump_events {
-                unsafe { pump() };
-            }
-            unsafe { (sdl.update)() };
-            let force = FORCE_RESCAN.swap(false, Ordering::AcqRel);
-            if force {
-                sdl_dyn::load_user_mappings(sdl);
-            }
-            if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
-                scanned = Some(Instant::now());
-                real_xinput_count = native_xinput_slots().unwrap_or_default().count_ones() as usize;
-                let mut n = 0;
-                let ids = unsafe { (sdl.get_gamepads)(&mut n) };
-                let list: Vec<u32> = if !ids.is_null() {
-                    let v = unsafe { std::slice::from_raw_parts(ids, n.max(0) as usize) }.to_vec();
-                    unsafe { (sdl.free)(ids.cast()) };
-                    v
-                } else {
-                    Vec::new()
-                };
-                sdl_dyn::log_unmapped_joysticks(sdl, &list, &mut seen_unmapped);
-                for id in list {
-                    if pads.iter().any(|o| o.id == id) {
-                        continue;
-                    }
-                    let gp = unsafe { (sdl.open)(id) };
-                    if gp.is_null() {
-                        continue;
-                    }
-                    let name = sdl_dyn::cstr_lossy(unsafe { (sdl.name_for_id)(id) });
-                    let kind = unsafe { (sdl.type_for_id)(id) };
-                    let vendor = unsafe { (sdl.vendor_for_id)(id) };
-                    let product = sdl.product_for_id.map_or(0, |f| unsafe { f(id) });
-                    // Skip newly-appeared ViGEmBus virtual Xbox 360 pads created by Water
-                    // while virtual pad forwarding is active so we never re-read our own output.
-                    if vpad_active()
-                        && pads.iter().any(|p| p.vpad.is_some())
-                        && vendor == 0x045e
-                        && product == 0x028e
-                    {
-                        unsafe { (sdl.close)(gp) };
-                        continue;
-                    }
-                    let family = ControllerFamily::classify(kind, vendor, &name);
-                    let mapping = sdl_dyn::mapping_for_id(sdl, id);
-                    let has_hid_path = sdl.get_path.is_some_and(|f| {
-                        let s = sdl_dyn::cstr_lossy(unsafe { f(gp) }).to_ascii_lowercase();
-                        s.contains("hid#") || s.contains("usb#") || s.contains("bthenum#")
-                    });
-                    let has_gyro = sdl_dyn::enable_sensors(sdl, gp);
-                    tracing::info!(
-                        "controllers: detected \"{}\" ({}, vid={:04x}, pid={:04x}, hid_path={})",
-                        name,
-                        family.label(),
-                        vendor,
-                        product,
-                        has_hid_path
-                    );
-                    pads.push(OpenPad {
-                        id,
-                        gp,
-                        name,
-                        family,
-                        has_hid_path,
-                        vendor,
-                        product,
-                        mapping,
-                        has_gyro,
-                        last_shm: State::default(),
-                        rumble: (0, 0),
-                        rumbled: Instant::now(),
-                        vpad: None,
-                    });
-                }
-            }
-
-            let cfg = settings();
-            let cal = cfg.calibration;
-            let rumble_target = rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take();
-            let game_active = USERS.load(Ordering::Acquire) > 0;
-            let virtual_on = vpad_active();
-            let virtual_include_xbox = vpad_include_xbox();
-            let mut ui_list = Vec::with_capacity(pads.len());
-            let mut launcher_pads = Vec::with_capacity(pads.len());
-            let mut summary = ConnectedPadSummary { sdl_active: true, ..Default::default() };
-            let mut shm_idx = 0usize;
-            let mut vpad_idx = 0usize;
-            let mut xbox_skipped = 0usize;
-
-            pads.retain_mut(|o| {
-                if !unsafe { (sdl.connected)(o.gp) } {
-                    tracing::info!("controllers: {} disconnected", o.name);
-                    drop(o.vpad.take());
-                    unsafe { (sdl.close)(o.gp) };
-                    return false;
-                }
-                let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
-                let lx_f = sticks[0] as f32 / 32767.0;
-                let ly_f = sticks[1] as f32 / 32767.0;
-                let rx_f = sticks[2] as f32 / 32767.0;
-                let ry_f = sticks[3] as f32 / 32767.0;
-                let lt_f = triggers[0].max(0) as f32 / 32767.0;
-                let rt_f = triggers[1].max(0) as f32 / 32767.0;
-                let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
-                launcher_pads.push(LauncherPadSample {
-                    id: o.id,
-                    buttons,
-                    misc,
-                    lx: lx_f.clamp(-1.0, 1.0),
-                    ly: ly_f.clamp(-1.0, 1.0),
-                    rx: rx_f.clamp(-1.0, 1.0),
-                    ry: ry_f.clamp(-1.0, 1.0),
-                    lt: lt_f.clamp(0.0, 1.0),
-                    rt: rt_f.clamp(0.0, 1.0),
-                    touchpads,
-                });
-
-                summary.total += 1;
-                if let Some(m) = &o.mapping {
-                    if !summary.sdl_mappings.contains(m) {
-                        summary.sdl_mappings.push(m.clone());
-                    }
-                }
-                if cfg.families.is_enabled(o.family) {
-                    if o.family == ControllerFamily::Xbox && !o.has_hid_path {
-                        summary.xbox_enabled += 1;
-                    } else {
-                        summary.non_xbox_enabled += 1;
-                        if o.vendor != 0 || o.product != 0 {
-                            let vp = (o.vendor, o.product);
-                            if !summary.non_xbox_vid_pids.contains(&vp) {
-                                summary.non_xbox_vid_pids.push(vp);
-                            }
-                        }
-                    }
-                }
-
-                let raw_state = {
-                    let mut st = State {
-                        packet: 0,
-                        buttons,
-                        paddles: paddles.iter().enumerate().fold(0, |mask, (i, down)| mask | (u8::from(*down) << i)),
-                        lx: sticks[0],
-                        ly: sticks[1],
-                        rx: sticks[2],
-                        ry: sticks[3],
-                        lt: sdl_dyn::trigger_u8(triggers[0]),
-                        rt: sdl_dyn::trigger_u8(triggers[1]),
-                        family: o.family.slot_family(),
-                        device_id: o.id,
-                        ..Default::default()
-                    };
-                    if let Some((accel, gyro)) = motion {
-                        st.set_motion(accel, gyro);
-                    }
-                    st
-                };
-
-                let id_str = format!("sdl-{}", o.id);
-                if rumble_target.as_deref() == Some(id_str.as_str()) && cal.rumble_enabled {
-                    unsafe { (sdl.rumble)(o.gp, 0xFFFF, 0xFFFF, 400) };
-                }
-
-                // Publish enabled controllers not already backed by a native XInput slot.
-                let mut assigned_slot = None;
-                let want_shm = game_active
-                    && shm_idx < shm::SLOTS
-                    && super::should_publish_to_shm(o.family, o.has_hid_path, &cfg.families, real_xinput_count, &mut xbox_skipped);
-                if want_shm {
-                    if let Some(s) = shared {
-                        let mut calibrated = cal.apply_to_state(raw_state);
-                        calibrated.packet = o.last_shm.packet;
-                        if calibrated != o.last_shm {
-                            calibrated.packet = calibrated.packet.wrapping_add(1);
-                        }
-                        o.last_shm = calibrated;
-                        s.slots[shm_idx].write(Some(calibrated));
-                        let want = if cal.rumble_enabled { s.slots[shm_idx].rumble() } else { (0, 0) };
-                        if want != o.rumble || (want != (0, 0) && o.rumbled.elapsed() > Duration::from_secs(20)) {
-                            let ms = if want == (0, 0) { 0 } else { 30_000 };
-                            unsafe { (sdl.rumble)(o.gp, want.0, want.1, ms) };
-                            o.rumble = want;
-                            o.rumbled = Instant::now();
-                        }
-                        assigned_slot = Some(shm_idx);
-                        shm_idx += 1;
-                    }
-                }
-
-                // Optional OS virtual Xbox 360 gamepad (ViGEmBus) for HeadlessHost launches.
-                let want_vpad = virtual_on
-                    && !game_active
-                    && vpad_idx < 4
-                    && cfg.families.is_enabled(o.family)
-                    && (virtual_include_xbox || o.family != ControllerFamily::Xbox || o.has_hid_path);
-                if want_vpad {
-                    if o.vpad.is_none() {
-                        match crate::vpad::VirtualXboxPad::create(&o.name) {
-                            Ok(vp) => {
-                                tracing::info!("controllers: created {} virtual Xbox pad for {}", crate::vpad::backend_name(), o.name);
-                                o.vpad = Some(vp);
-                            }
-                            Err(e) => tracing::warn!("controllers: virtual pad for {} failed: {e}", o.name),
-                        }
-                    }
-                    if let Some(vp) = o.vpad.as_mut() {
-                        let calibrated = cal.apply_to_state(raw_state);
-                        let _ = vp.update(crate::vpad::VirtualPadState {
-                            buttons: calibrated.buttons,
-                            lx: calibrated.lx,
-                            ly: calibrated.ly,
-                            rx: calibrated.rx,
-                            ry: calibrated.ry,
-                            lt: calibrated.lt,
-                            rt: calibrated.rt,
-                        });
-                        if let Some((low, high)) = vp.poll_rumble() {
-                            if cal.rumble_enabled {
-                                let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
-                                unsafe { (sdl.rumble)(o.gp, low, high, ms) };
-                            }
-                        }
-                        assigned_slot = Some(vpad_idx);
-                        vpad_idx += 1;
-                    }
-                } else if o.vpad.is_some() {
-                    o.vpad = None;
-                }
-
-                if ui_active() {
-                    let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
-                    let (accel, gyro, has_m) = match motion {
-                        Some((a, g)) => (a, g, true),
-                        None => ([0.0; 3], [0.0; 3], false),
-                    };
-                    let live = build_live_input(
-                        buttons,
-                        misc,
-                        touchpad,
-                        paddles,
-                        lx_f,
-                        ly_f,
-                        rx_f,
-                        ry_f,
-                        lt_f,
-                        rt_f,
-                        accel,
-                        gyro,
-                        has_m,
-                        &cal,
-                    );
-                    ui_list.push(DetectedController {
-                        id: id_str,
-                        name: o.name.clone(),
-                        family: o.family,
-                        vendor_id: o.vendor,
-                        product_id: o.product,
-                        connection: conn,
-                        slot: assigned_slot,
-                        battery_percent: batt,
-                        backend: "SDL3",
-                        has_rumble: true,
-                        has_gyro: o.has_gyro,
-                        live,
-                    });
-                }
-                true
-            });
-
-            super::dispatch_sdl_haptic(sdl, pads.iter().map(|pad| (pad.gp, pad.vendor)));
-            publish_summary(summary);
-            emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
-
-            if let Some(s) = shared {
-                for slot in shm_idx..shm::SLOTS {
-                    s.slots[slot].write(None);
-                }
-                if game_active {
-                    s.heartbeat.store(shm::now_ms(), Ordering::Relaxed);
-                }
-            }
-            if ui_active() {
-                *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = DetectionSnapshot {
-                    backend: "SDL3",
-                    controllers: ui_list,
-                    note: None,
-                };
-            }
-            let interval = if game_active || virtual_on { 2 } else if pads.is_empty() { 100 } else { 12 };
-            std::thread::sleep(Duration::from_millis(interval));
-        }
-    }
-
-    /// Fallback when `SDL3.dll` is missing next to Water on Windows: expose Xbox XInput pads.
-    fn run_xinput_ui_loop() {
-        #[repr(C)]
-        #[derive(Clone, Copy, Default)]
-        struct XPad {
-            packet: u32,
-            buttons: u16,
-            lt: u8,
-            rt: u8,
-            lx: i16,
-            ly: i16,
-            rx: i16,
-            ry: i16,
-        }
-        type GetState = unsafe extern "system" fn(u32, *mut XPad) -> u32;
-        type SetState = unsafe extern "system" fn(u32, *mut [u16; 2]) -> u32;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn LoadLibraryW(name: *const u16) -> *mut c_void;
-            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-        }
-        let mut funcs: Option<(GetState, Option<SetState>)> = None;
-        for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
-            let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
-            let m = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if m.is_null() {
-                continue;
-            }
-            // The extended function returns the Guide bit alongside the normal buttons.
-            let mut g = unsafe { GetProcAddress(m, 100usize as *const c_char) };
-            if g.is_null() {
-                g = unsafe { GetProcAddress(m, c"XInputGetState".as_ptr()) };
-            }
-            if !g.is_null() {
-                let s = unsafe { GetProcAddress(m, c"XInputSetState".as_ptr()) };
-                let get: GetState = unsafe { std::mem::transmute(g) };
-                let set = (!s.is_null()).then(|| unsafe { std::mem::transmute(s) });
-                funcs = Some((get, set));
-                break;
-            }
-        }
-        let mut last_launcher: Option<LauncherPadFrame> = None;
-        loop {
-            if !reader_needed() {
-                let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-                if !reader_needed() {
-                    *running = false;
-                    return;
-                }
-            }
-            let cfg = settings();
-            let cal = cfg.calibration;
-            let rumble_target = rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take();
-            let mut list = Vec::new();
-            let mut launcher_pads = Vec::new();
-            if let Some((get, set)) = funcs {
-                for i in 0..4usize {
-                    let mut xp = XPad::default();
-                    if unsafe { get(i as u32, &mut xp) } == 0 {
-                        let lx_f = (xp.lx as f32 / 32767.0).clamp(-1.0, 1.0);
-                        let ly_f = (xp.ly as f32 / 32767.0).clamp(-1.0, 1.0);
-                        let rx_f = (xp.rx as f32 / 32767.0).clamp(-1.0, 1.0);
-                        let ry_f = (xp.ry as f32 / 32767.0).clamp(-1.0, 1.0);
-                        let lt_f = (xp.lt as f32 / 255.0).clamp(0.0, 1.0);
-                        let rt_f = (xp.rt as f32 / 255.0).clamp(0.0, 1.0);
-                        launcher_pads.push(LauncherPadSample {
-                            id: i as u32 + 1,
-                            buttons: xp.buttons,
-                            misc: false,
-                            lx: lx_f,
-                            ly: ly_f,
-                            rx: rx_f,
-                            ry: ry_f,
-                            lt: lt_f,
-                            rt: rt_f,
-                            touchpads: Default::default(),
-                        });
-                        let id = format!("xinput-{i}");
-                        if rumble_target.as_deref() == Some(id.as_str()) && cal.rumble_enabled
-                            && let Some(set_fn) = set
-                        {
-                            let mut v = [0x5000u16, 0x9000u16];
-                            unsafe { set_fn(i as u32, &mut v) };
-                        }
-                        if ui_active() {
-                            let live = build_live_input(
-                                xp.buttons,
-                                false,
-                                false,
-                                [false; 4],
-                                lx_f,
-                                ly_f,
-                                rx_f,
-                                ry_f,
-                                lt_f,
-                                rt_f,
-                                [0.0; 3],
-                                [0.0; 3],
-                                false,
-                                &cal,
-                            );
-                            list.push(DetectedController {
-                                id,
-                                name: format!("Xbox Controller #{}", i + 1),
-                                family: ControllerFamily::Xbox,
-                                vendor_id: 0x045e,
-                                product_id: 0,
-                                connection: ConnectionKind::Unknown,
-                                slot: Some(i),
-                                battery_percent: None,
-                                backend: "XInput",
-                                has_rumble: set.is_some(),
-                                has_gyro: false,
-                                live,
-                            });
-                        }
-                    }
-                }
-            }
-            let total = launcher_pads.len();
-            publish_summary(ConnectedPadSummary {
-                total,
-                xbox_enabled: if cfg.families.xbox { total } else { 0 },
-                non_xbox_enabled: 0,
-                non_xbox_vid_pids: Vec::new(),
-                sdl_mappings: Vec::new(),
-                sdl_active: false,
-            });
-            emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: total, pads: launcher_pads });
-            let interval = if total == 0 { 100 } else { 16 };
-            if ui_active() {
-                *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = DetectionSnapshot {
-                    backend: "XInput",
-                    controllers: list,
-                    note: Some("SDL3.dll is missing next to Water; only Xbox XInput controllers are visible.".into()),
-                };
-            }
-            std::thread::sleep(Duration::from_millis(interval));
-        }
-    }
-}
-
-#[cfg(not(windows))]
 mod platform {
     use super::shm::State;
     use super::{
@@ -2789,7 +2100,6 @@ mod tests {
         assert_eq!(live.gyro, [1.0, -0.5, 0.0]);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn linux_sysfs_discovery_filters_gamepads_and_ignores_mice_and_imus() {
         let root = std::env::temp_dir().join(format!("sir-sysfs-pads-{}", std::process::id()));
@@ -2848,31 +2158,6 @@ mod tests {
     }
 
     #[test]
-    fn shm_publish_gate_publishes_unbacked_xbox_pads_without_duplicating_real_xinput() {
-        let all = FamilyToggles::default();
-        // 1 real native XInput pad + 1 HID Xbox-classified pad enumerated FIRST:
-        // the HID pad must be published and must NOT consume the native XInput skip!
-        let mut skipped = 0;
-        assert!(should_publish_to_shm(ControllerFamily::Xbox, true, &all, 1, &mut skipped));
-        assert_eq!(skipped, 0);
-        assert!(!should_publish_to_shm(ControllerFamily::Xbox, false, &all, 1, &mut skipped));
-        assert_eq!(skipped, 1);
-        assert!(should_publish_to_shm(ControllerFamily::Xbox, false, &all, 1, &mut skipped));
-        assert!(should_publish_to_shm(ControllerFamily::PlayStation, true, &all, 1, &mut skipped));
-
-        // 0 real native XInput pads connected: Xbox-classified pad is published.
-        let mut skipped_zero = 0;
-        assert!(should_publish_to_shm(ControllerFamily::Xbox, false, &all, 0, &mut skipped_zero));
-        assert_eq!(skipped_zero, 0);
-
-        // Disabled family stays blocked.
-        let no_xbox = FamilyToggles { xbox: false, ..all };
-        let mut skipped_off = 0;
-        assert!(!should_publish_to_shm(ControllerFamily::Xbox, true, &no_xbox, 0, &mut skipped_off));
-        assert!(should_publish_to_shm(ControllerFamily::SwitchPro, true, &no_xbox, 0, &mut skipped_off));
-    }
-
-    #[test]
     fn demand_driven_translation_only_triggers_when_needed() {
         let all = FamilyToggles::default();
         let xbox_only = ConnectedPadSummary {
@@ -2898,7 +2183,6 @@ mod tests {
         assert!(!switch_pad.needs_translation(2, &all, true));
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn steam_deck_evdev_maps_triggers_touchpads_and_qam_without_dpad_collision() {
         let mut bounds = std::collections::HashMap::new();

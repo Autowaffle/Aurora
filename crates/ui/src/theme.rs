@@ -941,16 +941,6 @@ pub fn install_fonts_for_theme(
     let mut system: Vec<String> = Vec::new();
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut system_emoji: Vec<String> = Vec::new();
-    #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("WINDIR").map(|w| std::path::PathBuf::from(w).join("Fonts")) {
-        for file in ["msyh.ttc", "YuGothM.ttc", "malgun.ttf", "Nirmala.ttc", "tahoma.ttf", "seguisym.ttf"] {
-            if let Some(bytes) = map_font(&dir.join(file)) {
-                let name = format!("system-{file}");
-                fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_static(bytes)));
-                system.push(name);
-            }
-        }
-    }
     #[cfg(target_os = "linux")]
     for (i, f) in linux_fonts::discover().iter().enumerate() {
         if let Some(bytes) = map_font(&f.path) {

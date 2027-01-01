@@ -502,7 +502,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }),
                 ));
             }
-            #[cfg(not(windows))]
             {
                 let precompile = client::shaders::precompile();
                 out.push(toggle(
@@ -532,22 +531,6 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         }),
                     ));
                 }
-            }
-            #[cfg(windows)]
-            if let Some(bg) = client::steam_setting(client::SteamSetting::ShaderBackgroundProcessing) {
-                let note = locked
-                    .map(|why| i18n::tr_dyn(why).to_string())
-                    .unwrap_or_else(|| t!("Steam compiles downloaded shaders while it's open and idle.").into());
-                out.push(toggle_enabled(
-                    "dl-shader-bg",
-                    t!("Allow background processing of Vulkan shaders"),
-                    &note,
-                    bg,
-                    locked.is_none(),
-                    act(move |_, _, _| {
-                        let _ = client::set_steam_setting(client::SteamSetting::ShaderBackgroundProcessing, !bg);
-                    }),
-                ));
             }
             out
         }

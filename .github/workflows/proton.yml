@@ -1,0 +1,36 @@
+name: Proton libraries
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Ubuntu 22.04's MinGW-w64 8 lacks GetHostNameW@8 for 32-bit Rust.
+    # Use 24.04's MinGW-w64 11 only for the game DLLs.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu,i686-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cross-compile the Proton game libraries
+        run: tools/build-proton-client.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proton
+          path: |
+            target/release/steamclient32.dll
+            target/release/steamclient64.dll
+          if-no-files-found: error
+          retention-days: 1

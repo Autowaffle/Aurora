@@ -120,8 +120,6 @@ pub struct Settings {
     themes: crate::app::SharedThemeManager,
     confirm_uninstall: Option<String>,
     option_hex_bufs: std::collections::HashMap<String, String>,
-    /// Cached "are we the steam:// handler?" (registry lookups are slow).
-    handler: Option<bool>,
     restore: Option<super::storage_ui::StorageDialog>,
 }
 
@@ -135,7 +133,6 @@ impl Settings {
             themes,
             confirm_uninstall: None,
             option_hex_bufs: Default::default(),
-            handler: None,
             restore: None,
         }
     }
@@ -230,7 +227,7 @@ impl Extension for Settings {
                         w::page_title(ui, &t, t!("Plugins"), Some(t!("Scripts you install yourself. Each one runs in a sandbox and only gets the permissions you approve.")));
                         ctx.settings_for("plugins", ui);
                     }
-                    Section::Interface => interface(ui, &t, ctx, &self.flags, &mut self.handler),
+                    Section::Interface => interface(ui, &t, ctx, &self.flags),
                     Section::Store => {
                         w::page_title(ui, &t, t!("Store"), None);
                         w::card(&t).show(ui, |ui| {
@@ -448,12 +445,10 @@ fn library(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     if info_row(ui, t, t!("Library folders"), &t!("{n} folders", n = n), Some(t!("Add library folder…"))) {
         add_library_folder(ctx);
     }
-    #[cfg(not(windows))]
     proton_version(ui, t);
 }
 
 /// Linux: pick which Proton Water runs Windows games with.
-#[cfg(not(windows))]
 fn proton_version(ui: &mut Ui, t: &Theme) {
     let builds = client::proton_builds();
     if builds.is_empty() {
@@ -532,7 +527,6 @@ fn steam_download_settings(ui: &mut Ui, t: &Theme) {
     );
     // Linux: Water compiles before launch instead, and turns Steam's
     // background processing off before every game while it does.
-    #[cfg(not(windows))]
     {
         let mut on = client::shaders::precompile();
         switch(
@@ -550,8 +544,6 @@ fn steam_download_settings(ui: &mut Ui, t: &Theme) {
             steam_switch(ui, S::ShaderBackgroundProcessing, t!("Allow background processing of Vulkan shaders"), t!("Steam compiles downloaded shaders while it's open and idle."));
         }
     }
-    #[cfg(windows)]
-    steam_switch(ui, S::ShaderBackgroundProcessing, t!("Allow background processing of Vulkan shaders"), t!("Steam compiles downloaded shaders while it's open and idle."));
     if let Some(why) = locked {
         ui.add(egui::Label::new(w::text(i18n::tr_dyn(why), 12.5, t.text_dim)).wrap());
     }
@@ -1037,7 +1029,7 @@ fn theme_warning_banner(ui: &mut Ui, t: &Theme, title: &str, body: &str) {
         });
 }
 
-fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler: &mut Option<bool>) {
+fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     w::page_title(ui, t, t!("Interface"), None);
     let mut f = *flags.lock().unwrap();
     w::card(t).show(ui, |ui| {
@@ -1059,27 +1051,6 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         row(ui, t!("Use the system title bar"), t!("Show your system's title bar and window borders instead of Water's own."), &mut f.system_title_bar);
     });
     *flags.lock().unwrap() = f;
-    ui.add_space(12.0);
-    let mut on = *handler.get_or_insert_with(crate::links::is_default_handler);
-    w::card(t).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(w::text_semibold(t!("Open steam:// links with Water"), 14.5, t.text));
-                ui.add(egui::Label::new(w::text(t!("Store buttons, desktop shortcuts and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client."), 12.5, t.text_dim)).wrap());
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(toggle(&mut on)).changed() {
-                    let r = if on { crate::links::register() } else { crate::links::unregister() };
-                    match r {
-                        Ok(()) => ctx.toast(if on { t!("steam:// links now open in Water") } else { t!("steam:// links handed back") }),
-                        Err(e) => ctx.toast(e),
-                    }
-                    *handler = None;
-                }
-            });
-        });
-    });
     ui.add_space(12.0);
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1215,7 +1186,6 @@ fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::st
 
 fn about(ui: &mut Ui, t: &Theme) {
     w::page_title(ui, t, t!("About"), None);
-    crate::updater::settings_ui(ui, t);
     ui.add_space(12.0);
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());

@@ -341,13 +341,6 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
-    }
     false
 }
 
@@ -467,12 +460,6 @@ fn read_upload_file(path: &Path, max_bytes: u64) -> Result<(String, Vec<u8>), St
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
         let f = opts.open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         reject_symlink_ancestors(path)?;
         f

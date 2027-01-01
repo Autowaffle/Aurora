@@ -15,7 +15,6 @@ use ui::{Theme, icons, widgets as w};
 pub enum PropTab {
     #[default]
     General,
-    #[cfg(not(windows))]
     Compatibility,
     Updates,
     Files,
@@ -29,7 +28,6 @@ pub enum PropTab {
 
 const TABS: &[(PropTab, &str)] = &[
     (PropTab::General, "General"),
-    #[cfg(not(windows))]
     (PropTab::Compatibility, "Compatibility"),
     (PropTab::Updates, "Updates"),
     (PropTab::Files, "Installed files"),
@@ -251,7 +249,6 @@ pub fn logo(app: AppId) -> String {
 /// Big Picture saves "Native" or "Default Proton" even when that is what runs
 /// without a choice; here both count as no choice. `native` is
 /// [`client::native_build`]'s answer.
-#[cfg(not(windows))]
 fn is_default_choice(saved: &str, native: Option<(bool, bool)>) -> bool {
     match native {
         Some((true, _)) => saved == client::NATIVE,
@@ -260,7 +257,7 @@ fn is_default_choice(saved: &str, native: Option<(bool, bool)>) -> bool {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod compatibility_tests {
     use super::is_default_choice;
 
@@ -319,7 +316,6 @@ impl Library {
                             self.tab_cloud(ui, t, ctx, app_id, &name, installed.as_ref(), owned.as_ref());
                             self.tab_general(ui, t, ctx, app_id, owned.as_ref());
                         }
-                        #[cfg(not(windows))]
                         PropTab::Compatibility => self.tab_compatibility(ui, t, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Updates => self.tab_updates(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Files => self.tab_files(ui, t, ctx, app_id, installed.as_ref()),
@@ -670,7 +666,6 @@ impl Library {
         }
     }
 
-    #[cfg(not(windows))]
     fn tab_compatibility(&mut self, ui: &mut Ui, t: &Theme, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
         let builds = client::proton_builds();
         let native = owned.zip(installed).and_then(|(o, g)| client::native_build(o, &g.install_dir));
@@ -870,7 +865,6 @@ impl Library {
                 if w::button(ui, t, Some(icons::FOLDER), t!("Browse…"), w::Kind::Secondary, w::Size::Sm).clicked() {
                     local::open_folder(&g.install_dir);
                 }
-                #[cfg(not(windows))]
                 if let Some(pfx) = local::compat::prefix_dir(&g.install_dir, app) {
                     if w::button(ui, t, Some(icons::FOLDER), t!("Browse Proton prefix"), w::Kind::Secondary, w::Size::Sm).clicked() {
                         local::open_folder(&pfx);
@@ -1382,13 +1376,6 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
     if pre.file_type().is_symlink() || !pre.is_file() {
         return Err("custom art source must be a regular file".into());
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (pre.file_attributes() & 0x0400) != 0 {
-            return Err("custom art source must not be a reparse point".into());
-        }
-    }
     if pre.len() > MAX_CUSTOM_ART_BYTES {
         return Err("custom art exceeds 16 MiB limit".into());
     }
@@ -1398,11 +1385,6 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
     }
     let file = opts.open(src).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;

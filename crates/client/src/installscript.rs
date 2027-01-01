@@ -6,9 +6,8 @@
 //! Like Steam, a "Run Process" step is skipped once its `HasRunKey` registry
 //! value is set (Steam ran it before), and we remember what we ran ourselves
 //! (`install-scripts.txt` in the data folder) instead of writing Steam's
-//! machine-wide keys, which needs admin rights. On Windows that's once per
-//! PC (a redistributable installs for every game); on Linux, once per Proton
-//! prefix (each game has its own Windows). Native Linux games have none.
+//! machine-wide keys. Each game has its own Proton prefix. Native Linux
+//! games skip this step.
 //!
 //! The registry is written in its 32-bit view (`/reg:32`), as Steam does.
 
@@ -51,7 +50,6 @@ pub fn pending(app: &OwnedApp, install_dir: &Path) -> Option<Pending> {
         return None;
     }
     // Native Linux games don't run Windows scripts.
-    #[cfg(not(windows))]
     if crate::launch::in_prefix(app, install_dir, "cmd", &[]).is_none() {
         return None;
     }
@@ -167,10 +165,9 @@ fn is_script(path: &Path) -> bool {
     text.get(..15).is_some_and(|t| t.eq_ignore_ascii_case("\"installscript\""))
 }
 
-/// Where "already done" applies: the whole PC on Windows, the game's
-/// prefix on Linux.
+/// Install script state is scoped to the game's Proton prefix.
 fn scope(app: AppId) -> String {
-    if cfg!(windows) { "pc".into() } else { format!("app{app}") }
+    format!("app{app}")
 }
 
 fn plan(root: &vdf::Obj, script: &Path, install_dir: &Path, scope: &str, app: &OwnedApp, done: &BTreeSet<String>) -> Vec<Step> {
@@ -239,14 +236,13 @@ impl Vars {
 
     /// A Windows path for something on this disk (Linux: Wine's `Z:` drive).
     fn win_path(p: &Path) -> String {
-        if cfg!(windows) { p.display().to_string() } else { format!("Z:{}", p.display().to_string().replace('/', "\\")) }
+        format!("Z:{}", p.display().to_string().replace('/', "\\"))
     }
 
     fn expand(&self, s: &str) -> String {
         let install = Self::win_path(&self.install_dir);
-        let windir = if cfg!(windows) { std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) } else { "C:\\windows".into() };
         let mut out = s.to_string();
-        for (var, value) in [("%INSTALLDIR%", install.as_str()), ("%ROOTDRIVE%", "C:"), ("%WINDIR%", windir.as_str()), ("%LANGUAGE%", "english")] {
+        for (var, value) in [("%INSTALLDIR%", install.as_str()), ("%ROOTDRIVE%", "C:"), ("%WINDIR%", "C:\\windows"), ("%LANGUAGE%", "english")] {
             out = replace_ci(&out, var, value);
         }
         out
@@ -354,18 +350,6 @@ fn esc(s: &str) -> String {
 
 /// The value `name` under a `HasRunKey` (Steam sets it once a step ran).
 fn has_run_value(app: &OwnedApp, install_dir: &Path, key: &str, name: &str) -> Option<u64> {
-    #[cfg(windows)]
-    {
-        let _ = (app, install_dir);
-        let out = quiet(Command::new("reg").args(["query", key, "/v", name, "/reg:32"]))
-            .stdout(std::process::Stdio::piped())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let hex = text.lines().find(|l| l.contains("REG_DWORD"))?.split_whitespace().last()?;
-        return u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok();
-    }
-    #[cfg(not(windows))]
     {
         // The prefix's registry files: HKLM in system.reg, HKCU in user.reg.
         let pfx = local::compat::compat_data(install_dir, app.app_id)?.join("pfx");
@@ -385,7 +369,6 @@ fn has_run_value(app: &OwnedApp, install_dir: &Path, key: &str, name: &str) -> O
 }
 
 /// A dword in a Wine `.reg` file (`[Key\\Sub] …` then `"name"=dword:…`).
-#[cfg(not(windows))]
 fn reg_text_dword(text: &str, key: &str, name: &str) -> Option<u64> {
     let header = format!("[{}]", key.replace('\\', "\\\\")).to_ascii_lowercase();
     let mut lines = text.lines().skip_while(|l| !l.to_ascii_lowercase().starts_with(&header));
@@ -394,23 +377,11 @@ fn reg_text_dword(text: &str, key: &str, name: &str) -> Option<u64> {
     lines.take_while(|l| !l.starts_with('[')).find_map(|l| l.to_ascii_lowercase().strip_prefix(&want).and_then(|h| u64::from_str_radix(h.trim(), 16).ok()))
 }
 
-/// `reg import` of the script's keys (an admin prompt on Windows when it
-/// writes to HKEY_LOCAL_MACHINE and a plain import isn't allowed).
+/// Import registry keys into the game's Proton prefix.
 fn import(app: &OwnedApp, install_dir: &Path, text: &str) -> Result<(), String> {
     let file = data_dir().join(format!("installscript-{}.reg", app.app_id));
     std::fs::write(&file, text).map_err(|e| e.to_string())?;
     let result = (|| {
-        #[cfg(windows)]
-        {
-            let _ = install_dir;
-            let path = file.display().to_string();
-            let status = quiet(Command::new("reg").args(["import", &path, "/reg:32"])).status().map_err(|e| e.to_string())?;
-            if status.success() {
-                return Ok(());
-            }
-            return elevated::run_wait(Path::new("reg.exe"), &format!("import \"{path}\" /reg:32"), &data_dir());
-        }
-        #[cfg(not(windows))]
         {
             let args = ["import".to_string(), Vars::win_path(&file), "/reg:32".to_string()];
             let mut cmd = crate::launch::in_prefix(app, install_dir, "reg", &args).ok_or("not a Proton game")?;
@@ -427,29 +398,10 @@ fn installer_exit_ok(code: Option<i32>) -> bool {
     matches!(code, Some(0 | 3010))
 }
 
-/// Run one program and wait for it (an admin prompt on Windows when it asks
-/// for one, like most redistributable installers).
+/// Run a program in the game's prefix and wait for it.
 fn run_process(app: &OwnedApp, install_dir: &Path, exe: &Path, args: &str) -> Result<(), String> {
     let dir = exe.parent().unwrap_or(install_dir).to_path_buf();
     let split = split_args(args);
-    #[cfg(windows)]
-    {
-        let _ = app;
-        match quiet(Command::new(exe).args(&split).current_dir(&dir)).status() {
-            Ok(s) => {
-                tracing::info!("{} exited with {s}", exe.display());
-                if installer_exit_ok(s.code()) {
-                    Ok(())
-                } else {
-                    Err(format!("{} exited with {s}", exe.display()))
-                }
-            }
-            // ERROR_ELEVATION_REQUIRED
-            Err(e) if e.raw_os_error() == Some(740) => elevated::run_wait(exe, args, &dir),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-    #[cfg(not(windows))]
     {
         let is_batch = exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("cmd") || x.eq_ignore_ascii_case("bat"));
         let mut cmd = if is_batch {
@@ -492,13 +444,8 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-/// No console window on Windows; output isn't ours to show.
+/// Suppress output from the game's setup process.
 fn quiet(cmd: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
 }
 
@@ -520,92 +467,6 @@ fn mark_done(key: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(done_file()) {
         let _ = writeln!(f, "{key}");
-    }
-}
-
-/// Programs that need admin rights: started through the shell's "runas"
-/// (the UAC prompt), and waited for.
-#[cfg(windows)]
-mod elevated {
-    use std::ffi::c_void;
-    use std::path::Path;
-
-    #[repr(C)]
-    struct ShellExecuteInfo {
-        size: u32,
-        mask: u32,
-        hwnd: isize,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-        inst_app: isize,
-        id_list: *mut c_void,
-        class: *const u16,
-        hkey_class: isize,
-        hot_key: u32,
-        icon_or_monitor: isize,
-        process: isize,
-    }
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
-        fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
-        fn GetLastError() -> u32;
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    pub fn run_wait(exe: &Path, args: &str, dir: &Path) -> Result<(), String> {
-        const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
-        const SEE_MASK_NOASYNC: u32 = 0x100;
-        const SW_HIDE: i32 = 0;
-        let (verb, file, params, d) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args), wide(&dir.to_string_lossy()));
-        let mut info = ShellExecuteInfo {
-            size: std::mem::size_of::<ShellExecuteInfo>() as u32,
-            mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            hwnd: 0,
-            verb: verb.as_ptr(),
-            file: file.as_ptr(),
-            params: params.as_ptr(),
-            dir: d.as_ptr(),
-            show: SW_HIDE,
-            inst_app: 0,
-            id_list: std::ptr::null_mut(),
-            class: std::ptr::null(),
-            hkey_class: 0,
-            hot_key: 0,
-            icon_or_monitor: 0,
-            process: 0,
-        };
-        // SAFETY: the strings outlive the call; `info` is a valid SHELLEXECUTEINFOW.
-        if unsafe { ShellExecuteExW(&mut info) } == 0 {
-            // 1223: the player said no to the admin prompt.
-            return Err(format!("couldn't start {} with admin rights (error {})", exe.display(), unsafe { GetLastError() }));
-        }
-        let mut exit_code: u32 = 0;
-        let mut got_code = false;
-        if info.process != 0 {
-            // SAFETY: a process handle we own (SEE_MASK_NOCLOSEPROCESS).
-            unsafe {
-                WaitForSingleObject(info.process, u32::MAX);
-                got_code = GetExitCodeProcess(info.process, &mut exit_code) != 0;
-                CloseHandle(info.process);
-            }
-        }
-        if got_code && !super::installer_exit_ok(Some(exit_code as i32)) {
-            return Err(format!("{} exited with code {exit_code}", exe.display()));
-        }
-        Ok(())
     }
 }
 
@@ -661,7 +522,6 @@ mod tests {
     fn skips_32_bit_only_steps_and_finds_has_run() {
         let kv = vdf::parse(r#""a" { "Requirement_OS" { "Is64BitWindows" "0" } }"#).unwrap();
         assert!(!os_ok(kv.obj("a").unwrap()));
-        #[cfg(not(windows))]
         {
             let reg = "[Software\\\\Wow6432Node\\\\Valve\\\\Steam\\\\Apps\\\\1304930] 1700000000\n\"EasyAntiCheat\"=dword:00000001\n";
             assert_eq!(reg_text_dword(reg, "Software\\Wow6432Node\\Valve\\Steam\\Apps\\1304930", "EasyAntiCheat"), Some(1));

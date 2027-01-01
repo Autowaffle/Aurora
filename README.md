@@ -1,11 +1,11 @@
 # Water
 
-Water is an unofficial Steam client for Linux and Windows, built with Rust and egui.
+Water is an unofficial Steam client for Linux, built with Rust and egui.
 Browse your library, manage downloads, launch games, and chat with friends.
 
 ## Try it without signing in
 
-Install [Rust](https://rustup.rs/). On Linux, install the [build dependencies](.github/workflows/build.yml) first.
+Install [Rust](https://rustup.rs/) and the [Linux build dependencies](.github/workflows/build.yml).
 
 ```sh
 git clone https://github.com/Autowaffle/Water.git
@@ -17,15 +17,15 @@ Remove `--demo` to sign in. Add `--bigpicture` for the controller interface.
 
 ## Playing games
 
-On Linux, keep Steam installed for Proton and the Steam host. To build Water with
+Keep Steam installed for Proton and the Steam host. To build Water with
 the host, overlay, and web helpers, run the following from the project directory.
 
 ```sh
-cargo build --release --locked -p water -p steamhost -p vk_overlay -p html_shim -p html_helper
+cargo build --release --locked
 ./target/release/water
 ```
 
-Some Proton games also need the Windows client DLLs. See the [packaging workflow](.github/workflows/release.yml) for how they are built and bundled.
+Water can run Windows games through Proton. The Linux tarball includes both game libraries. For source builds, see [Proton setup](docs/steam-compatibility.md#building-the-proton-libraries).
 
 [Themes](docs/THEMING.md) · [Plugins](docs/plugins.md) · [Русский](README.ru.md)
 

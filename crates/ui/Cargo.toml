@@ -23,9 +23,5 @@ skrifa = { version = "0.44.0", default-features = false, features = ["std"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { workspace = true, features = ["wayland", "x11"] }
 
-# Direct3D 12 renderer, used when OpenGL can't start (see src/native.rs).
-[target.'cfg(windows)'.dependencies]
-eframe = { workspace = true, features = ["wgpu_no_default_features"] }
-wgpu = { version = "30", default-features = false, features = ["dx12"] }
 [dev-dependencies]
 image = { workspace = true, features = ["gif"] }

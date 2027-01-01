@@ -3,7 +3,6 @@
 //! - Linux: dynamically loads system `libwebkit2gtk-4.1.so.0` (or `4.0`) +
 //!   `libgtk-3.so.0` via `dlopen` so Water has zero hard WebKit/GTK link deps
 //!   and only loads WebKit when a game actually calls `LoadURL`.
-//! - Windows: uses the OS-built-in Edge WebView2 runtime via `wry` + `tao`.
 //!
 //! Line protocol over stdin / stdout (UTF-8):
 //!   stdin  <- `LOAD <url>` | `SIZE <w> <h>` | `CLOSE`
@@ -88,13 +87,6 @@ fn main() {
     let args = parse_args();
     #[cfg(target_os = "linux")]
     linux::run(args);
-    #[cfg(windows)]
-    windows_webview::run(args);
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = args;
-        emit("CLOSED");
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -417,100 +409,6 @@ mod linux {
     }
 }
 
-#[cfg(windows)]
-mod windows_webview {
-    use super::*;
-    use std::io::BufRead;
-    use tao::dpi::LogicalSize;
-    use tao::event::{Event, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoopBuilder};
-    use tao::window::WindowBuilder;
-    use wry::{PageLoadEvent, WebViewBuilder};
-
-    pub fn run(args: Args) {
-        let event_loop = EventLoopBuilder::<Cmd>::with_user_event().build();
-        let proxy = event_loop.create_proxy();
-
-        let window = match WindowBuilder::new()
-            .with_title(&args.title)
-            .with_inner_size(LogicalSize::new(args.width as f64, args.height as f64))
-            .with_visible(args.initial_url.is_some())
-            .build(&event_loop)
-        {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("water-html-helper: window build failed: {e}");
-                emit("CLOSED");
-                return;
-            }
-        };
-
-        let mut builder = WebViewBuilder::new()
-            .with_navigation_handler(|url| {
-                let clean = url.replace(['\r', '\n'], "");
-                emit(&format!("START 0 {clean}"));
-                emit(&format!("URL 0 {clean}"));
-                true
-            })
-            .with_on_page_load_handler(|event, url| {
-                if matches!(event, PageLoadEvent::Finished) {
-                    let clean = url.replace(['\r', '\n'], "");
-                    emit(&format!("FINISHED {clean}"));
-                }
-            });
-
-        if let Some(url) = &args.initial_url {
-            builder = builder.with_url(url);
-        }
-
-        let webview = match builder.build(&window) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("water-html-helper: WebView2 build failed: {e}");
-                emit("CLOSED");
-                return;
-            }
-        };
-
-        emit("READY");
-
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            for line in stdin.lock().lines() {
-                let Ok(line) = line else { break };
-                if let Some(cmd) = parse_cmd(&line) {
-                    let is_close = matches!(cmd, Cmd::Close);
-                    if proxy.send_event(cmd).is_err() || is_close {
-                        break;
-                    }
-                }
-            }
-            let _ = proxy.send_event(Cmd::Close);
-        });
-
-        event_loop.run(move |event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
-            match event {
-                Event::UserEvent(Cmd::Load(url)) => {
-                    let _ = webview.load_url(&url);
-                    window.set_visible(true);
-                }
-                Event::UserEvent(Cmd::Size(w, h)) => {
-                    window.set_inner_size(LogicalSize::new(w as f64, h as f64));
-                }
-                Event::UserEvent(Cmd::Close) => {
-                    emit("CLOSED");
-                    *control_flow = ControlFlow::Exit;
-                }
-                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                    emit("CLOSED");
-                    *control_flow = ControlFlow::Exit;
-                }
-                _ => {}
-            }
-        });
-    }
-}
 
 #[cfg(test)]
 mod tests {

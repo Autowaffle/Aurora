@@ -1,8 +1,5 @@
 //! `steam://` links, single-instance forwarding, and desktop shortcuts.
 //!
-//! - Water can register itself as the handler for `steam://` links
-//!   (Settings → Interface). The previous handler is saved so it can be
-//!   restored with one click.
 //! - Only one copy runs: a second launch (e.g. from a link or shortcut)
 //!   forwards its link to the running window over localhost and exits.
 
@@ -374,7 +371,6 @@ pub(crate) fn desktop_requested(args: impl IntoIterator<Item = impl AsRef<str>>)
     args.into_iter().any(|a| a.as_ref() == "--desktop")
 }
 
-
 pub(crate) fn is_allowed_payload(payload: &str) -> bool {
     let p = payload.trim();
     p == "show" || big_picture_mode(p).is_some() || parse(p).is_some()
@@ -486,139 +482,49 @@ pub fn listen(ctx: egui::Context) -> mpsc::Receiver<LinkRequest> {
     rx
 }
 
-fn exe() -> String {
-    std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
+/// Pin a shortcut to Water even when Steam owns the system URL handler.
+fn shortcut_text(exe: &Path, app_id: u32, name: &str) -> Result<String, String> {
+    let exe = exe.to_str().filter(|s| !s.chars().any(char::is_control)).ok_or("Invalid executable path")?;
+    // Desktop entries unescape the string first, then parse Exec quoting.
+    let quoted = exe.replace('\\', r"\\\\").replace('"', r#"\\""#)
+        .replace('$', r"\\$").replace('`', r"\\`").replace('%', "%%");
+    let label = name.replace(char::is_control, " ").replace('\\', r"\\");
+    Ok(format!("[Desktop Entry]\nType=Application\nName={label}\nX-Water-Game={app_id}\nIcon=water\nExec=\"{quoted}\" steam://rungameid/{app_id}\nTerminal=false\n"))
 }
 
-fn config_backup() -> PathBuf {
-    client::store::config_dir().join("steam-protocol-backup.txt")
+fn shortcut_path(app_id: u32) -> Option<PathBuf> {
+    Some(directories::UserDirs::new()?.desktop_dir()?.join(format!("water-{app_id}.desktop")))
 }
 
-#[cfg(windows)]
-fn reg(args: &[&str]) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-const KEY: &str = r"HKCU\Software\Classes\steam\shell\open\command";
-
-/// The command currently registered for `steam://` links, if any.
-#[cfg(windows)]
-pub fn current_handler() -> Option<String> {
-    let out = reg(&["query", KEY, "/ve"])?;
-    let line = out.lines().find(|l| l.contains("REG_SZ"))?;
-    Some(line.split("REG_SZ").nth(1)?.trim().to_string())
-}
-
-#[cfg(windows)]
-pub fn is_default_handler() -> bool {
-    current_handler().is_some_and(|h| h.to_lowercase().contains(&exe().to_lowercase()))
-}
-
-/// Make Water open `steam://` links (saves the old handler first).
-#[cfg(windows)]
-pub fn register() -> Result<(), String> {
-    if let Some(old) = current_handler().filter(|h| !h.to_lowercase().contains(&exe().to_lowercase())) {
-        let _ = std::fs::create_dir_all(client::store::config_dir());
-        let _ = std::fs::write(config_backup(), old);
-    }
-    let cmd = format!("\"{}\" \"%1\"", exe());
-    let ok = reg(&["add", r"HKCU\Software\Classes\steam", "/ve", "/d", "URL:steam protocol", "/f"]).is_some()
-        && reg(&["add", r"HKCU\Software\Classes\steam", "/v", "URL Protocol", "/d", "", "/f"]).is_some()
-        && reg(&["add", KEY, "/ve", "/d", &cmd, "/f"]).is_some();
-    if ok { Ok(()) } else { Err("Windows refused the change".into()) }
-}
-
-/// Give `steam://` links back to whatever handled them before.
-#[cfg(windows)]
-pub fn unregister() -> Result<(), String> {
-    match std::fs::read_to_string(config_backup()) {
-        Ok(old) if !old.trim().is_empty() => {
-            reg(&["add", KEY, "/ve", "/d", old.trim(), "/f"]).ok_or("Windows refused the change")?;
-        }
-        _ => {
-            // Nothing saved: point back at the official client if it's installed.
-            if let Some(root) = local::find_steam_root() {
-                let cmd = format!("\"{}\" -- \"%1\"", root.join("steam.exe").display());
-                reg(&["add", KEY, "/ve", "/d", &cmd, "/f"]).ok_or("Windows refused the change")?;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn is_default_handler() -> bool {
-    false
-}
-#[cfg(not(windows))]
-pub fn register() -> Result<(), String> {
-    Err("Only supported on Windows for now".into())
-}
-#[cfg(not(windows))]
-pub fn unregister() -> Result<(), String> {
-    Ok(())
-}
-
-/// Put a shortcut to a game on the desktop (an internet shortcut to
-/// `steam://rungameid/<id>`, with the game's own icon).
-pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
-    let desktop = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())).ok_or("No desktop folder found")?;
-    let safe: String = name
-        .chars()
-        .map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { ' ' } else { c })
-        .collect();
-    let trimmed = safe.trim().trim_matches('.');
-    let file_stem = if trimmed.is_empty() { format!("app-{app_id}") } else { trimmed.to_string() };
-    let path = desktop.join(format!("{file_stem}.url"));
-    let mut text = format!("[InternetShortcut]\r\nURL=steam://rungameid/{app_id}\r\n");
-    if let Some(icon) = icon {
-        let icon_str = icon.display().to_string();
-        if !icon_str.chars().any(char::is_control) {
-            text.push_str(&format!("IconFile={icon_str}\r\nIconIndex=0\r\n"));
-        }
-    }
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+pub fn desktop_shortcut(app_id: u32, name: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = shortcut_path(app_id).ok_or("No desktop folder found")?;
+    let exe = std::env::var_os("APPIMAGE").map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok()).ok_or("Cannot locate Water")?;
+    let text = shortcut_text(&exe, app_id, name)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o755)
+        .open(&path).map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
-/// Delete desktop shortcuts that start this game (ours and Steam's both use
-/// `steam://rungameid/<id>`). Returns how many were removed.
 pub fn remove_desktop_shortcuts(app_id: u32) -> usize {
-    let mut dirs = Vec::new();
-    if let Some(d) = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())) {
-        dirs.push(d);
+    let Some(path) = shortcut_path(app_id) else { return 0 };
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 65536) {
+        return 0;
     }
-    if let Some(public) = std::env::var_os("PUBLIC") {
-        dirs.push(PathBuf::from(public).join("Desktop"));
-    }
-    let mut removed = 0;
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
-            if path.extension().and_then(|x| x.to_str()).is_none_or(|x| !x.eq_ignore_ascii_case("url")) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            if shortcut_runs(&text, app_id) && std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-        }
-    }
-    removed
+    let marker = format!("X-Water-Game={app_id}");
+    let ours = std::fs::read_to_string(&path).is_ok_and(|text| text.lines().any(|line| line == marker));
+    usize::from(ours && std::fs::remove_file(path).is_ok())
 }
 
-/// Whether a .url file's target is exactly this game.
-fn shortcut_runs(text: &str, app_id: u32) -> bool {
-    text.lines().any(|l| {
-        let l = l.trim();
-        l.strip_prefix("URL=").is_some_and(|u| {
-            let u = u.trim().trim_end_matches('/');
-            u == format!("steam://rungameid/{app_id}") || u == format!("steam://run/{app_id}")
-        })
-    })
+#[cfg(test)]
+#[test]
+fn desktop_shortcut_escapes_fields() {
+    let entry = shortcut_text(Path::new("/opt/100% Water/water"), 570, "Test\nExec=extra").unwrap();
+    assert!(entry.contains("Name=Test Exec=extra\nX-Water-Game=570\n"));
+    assert!(entry.contains("Exec=\"/opt/100%% Water/water\" steam://rungameid/570\n"));
+    assert!(shortcut_text(Path::new("/tmp/a\nb"), 1, "Game").is_err());
 }
 
 #[cfg(test)]
@@ -731,30 +637,6 @@ mod ipc_auth_tests {
     }
 }
 
-/// Best icon for a game: its main executable.
-pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -> Option<PathBuf> {
-    let exe = app?.launch.iter().find(|l| l.runs_on_this_os() && l.executable.to_lowercase().ends_with(".exe"))?;
-    if exe.executable.is_empty()
-        || exe.executable.contains('\0')
-        || exe.executable.contains(':')
-        || exe.executable.starts_with('/')
-        || exe.executable.starts_with('\\')
-    {
-        return None;
-    }
-    let mut p = install_dir.to_path_buf();
-    for seg in exe.executable.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return None;
-        }
-        p.push(seg);
-    }
-    p.is_file().then_some(p)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,8 +674,6 @@ mod tests {
         assert_eq!(parse("steam://connect/1.2.3.4:27015;quit"), None);
         assert_eq!(parse("steam://connect/notaport"), None);
         assert_eq!(parse("https://example.com"), None);
-        assert!(shortcut_runs("[InternetShortcut]\r\nURL=steam://rungameid/570\r\n", 570));
-        assert!(!shortcut_runs("[InternetShortcut]\r\nURL=steam://rungameid/5700\r\n", 570));
     }
 
     #[test]

@@ -630,16 +630,7 @@ async fn online(
     account: &store::SavedAccount,
     storage: &SharedStorageJobs,
 ) -> Result<String, Error> {
-    launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
-    // Put Valve's steamclient back in the registry however this session ends.
-    struct RestoreRegistry;
-    impl Drop for RestoreRegistry {
-        fn drop(&mut self) {
-            launch::swap_restore_now();
-        }
-    }
-    let _restore = RestoreRegistry;
     let offline_start = link.is_none();
     // Keeps the quiet stream open while not connected.
     let mut quiet_tx: Option<mpsc::UnboundedSender<Packet>> = None;
@@ -790,12 +781,9 @@ async fn online(
             let script = app.filter(|_| !busy && starts_here).and_then(|a| crate::installscript::pending(a, &install_dir));
             // First launch in a new Proton prefix, no install script to
             // create it: set it up so our steamclient answers from the start.
-            #[cfg(not(windows))]
             let setup = app
                 .filter(|_| mode == Some(crate::LaunchMode::Water) && script.is_none() && !busy && !st.prefix_setups.contains(&app_id))
                 .and_then(|a| launch::prefix_setup(a, &install_dir));
-            #[cfg(windows)]
-            let setup: Option<std::process::Command> = None;
             if let Some(mut cmd) = setup {
                 st.prefix_setups.insert(app_id);
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
@@ -819,7 +807,6 @@ async fn online(
                     let _ = tx.send((app_id, install_dir, args));
                 });
             } else {
-            #[cfg(not(windows))]
             {
                 let pending = app.filter(|_| !busy && starts_here)
                     .and_then(|_| crate::shaders::pending(&install_dir, app_id));
@@ -850,10 +837,6 @@ async fn online(
                         let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx);
                     }
                 }
-            }
-            #[cfg(windows)]
-            {
-                let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx);
             }
             }
             }
@@ -1901,7 +1884,6 @@ async fn online(
                     crate::pads::stop_virtual_pads(include_xbox);
                 }
                 if let Some(token) = st.launch_tokens.remove(&app_id) {
-                    launch::swap_exited(&token);
                     st.ipc.forget(&token);
                     crate::ipc::game_closed(&conn, &st.auth, app_id);
                 }
@@ -3333,7 +3315,6 @@ impl Online {
                 self.running.insert(app_id, 0);
                 self.stop_flags.insert(app_id, stop_flag.clone());
                 self.official.insert(app_id, dir.to_path_buf());
-                #[cfg(not(windows))]
                 let overlay = if launch::app_overlay_enabled(app_id) {
                     self.ipc.overlay_port().map(|port| {
                         let tok = self.ipc.register(app_id);
@@ -3343,8 +3324,6 @@ impl Online {
                 } else {
                     None
                 };
-                #[cfg(windows)]
-                let overlay: Option<(u16, String)> = None;
                 let needs_vpad = launch::needs_water_input_route(app_id, args.controller);
                 let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
                 let include_xbox = ctrl_override == 1
@@ -3390,38 +3369,24 @@ impl Online {
                 return Ok(());
             }
             crate::LaunchMode::Water => {
+                if !launch::proton_client_available(app, dir) {
+                    sink(Event::Error("Proton steamclient DLL missing".into()));
+                    return Ok(());
+                }
                 let token = self.ipc.register(app_id);
-                let is64 = launch::exe_is_64bit(app, dir);
-                let dll64 = launch::steamclient_dll(true);
-                let dll32 = launch::steamclient_dll(false);
-                let primary_ok = match is64 {
-                    Some(true) => dll64.is_some(),
-                    Some(false) => dll32.is_some(),
-                    None => dll64.is_some() || dll32.is_some(),
-                };
-                let account_id = model::account_id(self.me);
-                let swapped = if primary_ok {
-                    launch::swap_begin_both(&token, dll64.as_deref(), dll32.as_deref(), account_id)
-                } else {
-                    Err("steamclient DLL missing".to_string())
-                };
                 let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
                 let input_decision = crate::pads::resolve_steam_input(ctrl_override, &crate::pads::settings().families);
-                let pads = (swapped.is_ok() && input_decision.enabled && input_decision.use_shm_bridge)
+                let pads = (input_decision.enabled && input_decision.use_shm_bridge)
                     .then(crate::pads::start)
                     .flatten();
-                #[cfg(not(windows))]
                 let (vpad_started, vpad_include_xbox) = {
                     let include_xbox = ctrl_override == 1
                         || crate::input_config::app_binding(app_id) != crate::input_config::BindingChoice::Auto;
-                    let ok = swapped.is_ok()
-                        && input_decision.enabled
+                    let ok = input_decision.enabled
                         && launch::needs_water_input_route(app_id, args.controller)
                         && crate::pads::start_virtual_pads(include_xbox);
                     (ok, include_xbox)
                 };
-                #[cfg(windows)]
-                let (vpad_started, vpad_include_xbox) = (false, false);
                 #[cfg(target_os = "linux")]
                 let overlay = if launch::app_overlay_enabled(app_id) {
                     self.ipc.overlay_port().map(|port| (port, token.clone()))
@@ -3430,10 +3395,8 @@ impl Online {
                 };
                 #[cfg(not(target_os = "linux"))]
                 let overlay: Option<(u16, String)> = None;
-                let started = swapped.and_then(|_| {
-                    let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                    launch::spawn_with_steamclient(app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, vpad_started)
-                });
+                let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
+                let started = launch::spawn_with_steamclient(app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, vpad_started);
                 if started.is_err() {
                     if pads.is_some() {
                         crate::pads::stop();
@@ -3455,15 +3418,9 @@ impl Online {
                             self.launch_layouts.insert(app_id, Default::default());
                         }
                         sink(Event::ControllerLayoutRoute { app_id, enabled: input_decision.enabled });
-                        // A game that never loads the DLL mustn't keep it in the registry.
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(300)).await;
-                            launch::swap_loaded(&token);
-                        });
                         self.track(app_id, dir, child, sink, exit_tx)?;
                     }
                     Err(e) => {
-                        launch::swap_exited(&token);
                         self.ipc.forget(&token);
                         sink(Event::Error(e));
                     }
@@ -3528,24 +3485,9 @@ impl Online {
         use crate::ipc::protocol::{Reply, Request};
         let crate::ipc::Call { app_id, token, pid, req, reply } = call;
         let (conn, me) = (self.conn.clone(), self.me);
-        let mark_swap_loaded = |tok: String| {
-            #[cfg(windows)]
-            {
-                // Keep our steamclient registered briefly after the first Hello
-                // so a launcher that spawns the actual gameplay child process
-                // (possibly of a different bitness) still loads Water's DLL.
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                    launch::swap_loaded(&tok);
-                });
-            }
-            #[cfg(not(windows))]
-            launch::swap_loaded(&tok);
-        };
         match req {
             Request::Hello if self.link != Link::Online => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Water's steamclient (offline)");
-                mark_swap_loaded(token);
                 let mut session = self.ipc_session(app_id);
                 session.stats = offline::offline_view(&offline::load_stats(me, app_id));
                 let _ = reply.send(Reply::Hello(Box::new(session)));
@@ -3562,7 +3504,6 @@ impl Online {
             }
             Request::Hello => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Water's steamclient");
-                mark_swap_loaded(token);
                 let session = self.ipc_session(app_id);
                 let language = session.game_language.clone();
                 tokio::spawn(async move {
@@ -4373,7 +4314,6 @@ async fn send_offline_stats(conn: &Connection, me: SteamId, app_id: AppId) {
     }
 }
 
-
 /// EFriendRelationship number.
 fn relationship_code(r: Relationship) -> u32 {
     match r {
@@ -4386,7 +4326,6 @@ fn relationship_code(r: Relationship) -> u32 {
         Relationship::Other(v) => v,
     }
 }
-
 
 /// Steam's purchase result details for key activation (EPurchaseResultDetail).
 fn key_error(detail: i32, result: i32) -> String {
@@ -4488,7 +4427,6 @@ async fn public_summary(steam_id: SteamId) -> (model::Visibility, bool) {
     };
     (vis, tag("vacBanned").as_deref() == Some("1"))
 }
-
 
 /// This run's session id: stable while the app runs (so reconnecting replaces
 /// our own old session), different from any other run or tool signed in to

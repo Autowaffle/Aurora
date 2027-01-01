@@ -1,7 +1,6 @@
 //! Linux decoding through the system's `ffmpeg` program: H.264 access units
 //! (Annex B) and AAC frames go in on stdin, raw NV12 pictures and f32 PCM
-//! come out on stdout. Same interface as the Media Foundation decoders in
-//! `mf.rs`, so the engine threads don't care which one runs.
+//! come out on stdout.
 //!
 //! Nothing is linked: without ffmpeg installed, trailers say so and the rest
 //! of the app is unaffected. Our own code still downloads and demuxes.
@@ -15,8 +14,8 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, String>;
 
-/// Like Media Foundation's per-thread setup: here, only "is ffmpeg there?".
-pub fn init_thread() -> Result<()> {
+/// Check whether the system decoder is installed.
+pub fn check_available() -> Result<()> {
     ffmpeg().map(|_| ()).ok_or_else(|| "FFmpeg isn't installed".into())
 }
 

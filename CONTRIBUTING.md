@@ -11,20 +11,22 @@ Thanks for helping! A few things keep the project easy to work on.
   - `perf:`, `ui:`, `i18n:` (translations), `docs:`, `chore:`, `ci:`, `refactor:`, `test:`
   - Add `!` for breaking changes: `feat!: …`
 - PRs are **squash-merged**, so the title is what ends up in the history.
-- CI must pass: it builds on Windows and runs `cargo test --workspace`.
-- Every merge to `main` produces a test build (setup + portable zip) on the
-  workflow run's page, so you can try your change before it's released.
+- When the PR is ready, open [Actions → Build](https://github.com/Autowaffle/Water/actions/workflows/build.yml),
+  click **Run workflow**, and select the PR's branch. Run it again after
+  pushing any new commits. Both `proton / build` and `linux` must pass on
+  the latest commit before merging.
+- The workflow cross-compiles the [Proton libraries](docs/steam-compatibility.md#building-the-proton-libraries),
+  builds and tests Water, and uploads a Linux tarball to the run's page.
 
 ## Releases (maintainers)
 
 Merging PRs doesn't publish anything by itself. A bot keeps an open
 "chore(main): release X.Y.Z" PR with the version bump and changelog.
-Merge it when you want to ship: the release is built and published, and
-installed copies of the app update themselves from it.
+Merge it to build and publish Linux packages.
 
 ## Code
 
-- Rust 2024, GNU toolchain (see `rust-toolchain.toml`). `cargo run -- --demo`
+- Rust 2024, stable toolchain (see `rust-toolchain.toml`). `cargo run -p water -- --demo`
   runs the app with sample data, no sign-in needed.
 - Every user-visible string goes through `t!("…")`, with a Russian line in
   `crates/i18n/locales/ru.toml`. `cargo test -p i18n` lists missing ones.

@@ -122,14 +122,6 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
     false
 }
 
@@ -491,7 +483,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 progress.disk_done.fetch_add(data_len, Ordering::Relaxed);
                 progress.written.fetch_add(data_len, Ordering::Relaxed);
                 if remaining[file_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    // Release any cached handle BEFORE rename (mandatory on Windows).
+                    // Release any cached handle before renaming.
                     open_handles.lock().unwrap().remove(&file_idx);
                     resolve_inside(&dir_buf, rel)?;
                     finish_file(path)?;
@@ -629,19 +621,6 @@ fn write_file_at(file: &File, offset: u64, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn write_file_at(file: &File, mut offset: u64, mut data: &[u8]) -> Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !data.is_empty() {
-        let n = file.seek_write(data, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-        }
-        data = &data[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
 
 /// Detect native executables and scripts by magic bytes so depots uploaded from
 /// Windows without `EDepotFileFlag::Executable` (e.g. Celeste) still launch.

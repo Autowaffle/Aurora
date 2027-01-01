@@ -195,7 +195,6 @@ enum MenuAct {
     Hide,
     Shortcut,
     Browse,
-    #[cfg(not(windows))]
     BrowsePrefix,
     Verify,
     Move,
@@ -699,12 +698,10 @@ impl Extension for Library {
                 });
             });
         });
-        if !cfg!(windows) {
-            let before = self.through_steam;
-            super::settings::switch(ui, &t, t!("Start games through the official Steam client"), t!("Water uses the windowless Steam host by default. Turn this on for games that need the official Steam client."), &mut self.through_steam);
-            if self.through_steam != before {
-                client::launch_through_steam(self.through_steam);
-            }
+        let before = self.through_steam;
+        super::settings::switch(ui, &t, t!("Start games through the official Steam client"), t!("Water uses the windowless Steam host by default. Turn this on for games that need the official Steam client."), &mut self.through_steam);
+        if self.through_steam != before {
+            client::launch_through_steam(self.through_steam);
         }
         true
     }
@@ -1125,7 +1122,6 @@ impl Library {
                     w::menu_spacing(ui);
                     item(ui, icons::DESKTOP, t!("Add desktop shortcut"), MenuAct::Shortcut);
                     item(ui, icons::FOLDER, t!("Browse local files"), MenuAct::Browse);
-                    #[cfg(not(windows))]
                     if ctx.local.games.iter().find(|g| g.app_id == id).and_then(|g| local::compat::prefix_dir(&g.install_dir, id)).is_some() {
                         item(ui, icons::FOLDER, t!("Browse Proton prefix"), MenuAct::BrowsePrefix);
                     }
@@ -1133,7 +1129,6 @@ impl Library {
                     item(ui, icons::DRIVES, t!("Move install folder…"), MenuAct::Move);
                     item(ui, icons::PACKAGE, t!("Back up game files…"), MenuAct::Backup);
                     item(ui, icons::RESTORE, t!("Restore game backup…"), MenuAct::Restore);
-                    #[cfg(not(windows))]
                     proton_submenu(ui, t, ctx, id, id);
                     w::menu_separator(ui, t);
                     if w::menu_item_tinted(ui, t, icons::TRASH, t!("Uninstall…"), Some(t.danger)).clicked() {
@@ -1209,7 +1204,6 @@ impl Library {
                     local::open_folder(&g.install_dir);
                 }
             }
-            #[cfg(not(windows))]
             MenuAct::BrowsePrefix => {
                 if let Some(dir) = local.and_then(|g| local::compat::prefix_dir(&g.install_dir, id)) {
                     local::open_folder(&dir);
@@ -1258,12 +1252,10 @@ impl Library {
     /// Put a just-installed game on the desktop, if the install asked for it.
     /// Runs from the download event, so it works whatever page is open.
     fn shortcut_for_finished(&mut self, ctx: &mut Ctx, id: AppId) {
-        let Some(library) = self.shortcut_after_install.remove(&id) else { return };
+        let Some(_) = self.shortcut_after_install.remove(&id) else { return };
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         let name = owned.map(|o| o.name.clone()).or_else(|| ctx.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone())).unwrap_or_else(|| id.to_string());
-        let folder = owned.map(|o| o.install_dir.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| name.clone());
-        let dir = library.join("steamapps").join("common").join(folder);
-        match crate::links::desktop_shortcut(id, &name, crate::links::game_icon(owned, &dir)) {
+        match crate::links::desktop_shortcut(id, &name) {
             Ok(_) => ctx.toast(t!("Shortcut added to your desktop")),
             Err(e) => ctx.toast(t!("Couldn't add a desktop shortcut: {error}", error = e)),
         }
@@ -2050,11 +2042,11 @@ impl Library {
             ui.add_space(8.0);
             ui.label(w::text_medium(t!("Program"), 12.5, t.text_dim));
             ui.horizontal(|ui| {
-                let hint = if cfg!(windows) { t!("Path to the game's .exe") } else { t!("Path to the game's program (Linux or Windows .exe)") };
+                let hint = t!("Path to the game's program (Linux or Windows .exe)");
                 ui.add(egui::TextEdit::singleline(&mut g.exe).hint_text(hint).desired_width(360.0).margin(vec2(10.0, 8.0))).with_edit_menu();
                 if w::button(ui, t, Some(icons::FOLDER), t!("Choose…"), w::Kind::Secondary, w::Size::Sm).clicked() {
                     // Linux programs often have no extension (or are AppImages): show everything there.
-                    let dialog = if cfg!(windows) { rfd::FileDialog::new().add_filter("Programs", &["exe", "bat", "cmd", "lnk"]) } else { rfd::FileDialog::new() };
+                    let dialog = rfd::FileDialog::new();
                     if let Some(path) = dialog.pick_file() {
                         g.exe = path.display().to_string();
                         if g.name.is_empty() {
@@ -2501,13 +2493,11 @@ impl Library {
     pub(crate) fn launch_custom(&mut self, ctx: &mut Ctx, i: usize) -> bool {
         self.backfill_shortcuts(ctx);
         let Some(g) = self.custom.get(i) else { return false };
-        // Windows programs run with Proton on Linux; shortcuts and
-        // admin-only programs go through the shell on Windows.
+        // Run Windows programs under Proton and native games directly.
         match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id, client::app_proton(g.id).as_deref()) {
-            Ok(Some(mut child)) => {
+            Ok(mut child) => {
                 std::thread::spawn(move || child.wait());
             }
-            Ok(None) => {}
             Err(e) => {
                 ctx.toast(e);
                 return false;
@@ -2556,7 +2546,6 @@ impl Library {
                     local::open_folder(dir);
                 }
             }
-            #[cfg(not(windows))]
             MenuAct::BrowsePrefix => {
                 if let Some(pfx) = client::non_steam_compat_data(&g.exe, g.steam_app_id) {
                     local::open_folder(&pfx);
@@ -2621,7 +2610,6 @@ impl Library {
                         local::open_folder(dir);
                     }
                 }
-                #[cfg(not(windows))]
                 if let Some(pfx) = client::non_steam_compat_data(&g.exe, g.steam_app_id) {
                     if w::button(ui, t, Some(icons::FOLDER), t!("Browse Proton prefix"), w::Kind::Secondary, w::Size::Lg).clicked() {
                         local::open_folder(&pfx);
@@ -2900,7 +2888,7 @@ impl Library {
                             if let Some(mode) = mode {
                                 let (mode, why) = match mode {
                                     client::LaunchMode::Water => (t!("Water"), t!("Achievements, cloud saves and friends work through Water.").to_string()),
-                                    client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else if cfg!(windows) { t!("Runs through Steam (anti-cheat)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
+                                    client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
                                     client::LaunchMode::HeadlessHost { .. } => (t!("Your Steam (no window)"), t!("Starts a limited, windowless instance of your own installed Steam in the background, with no store or friends. It signs in and closes when the game does.").to_string()),
                                     client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(&reason)),
                                 };
@@ -3050,7 +3038,6 @@ impl Library {
             if item(ui, icons::FOLDER, t!("Browse local files"), t.text) {
                 local::open_folder(&g.install_dir);
             }
-            #[cfg(not(windows))]
             if let Some(dir) = local::compat::prefix_dir(&g.install_dir, id) {
                 if item(ui, icons::FOLDER, t!("Browse Proton prefix"), t.text) {
                     local::open_folder(&dir);
@@ -3071,7 +3058,6 @@ impl Library {
         if item(ui, icons::RESTORE, t!("Restore game backup…"), t.text) {
             self.storage_dialog = Some(super::storage_ui::StorageDialog::Restore(super::storage_ui::RestoreDialog::new(ctx)));
         }
-        #[cfg(not(windows))]
         proton_submenu(ui, t, ctx, id, id);
         if item(ui, icons::INFO, t!("Get help with this game"), t.text) {
             ctx.navigate("support", Some(format!("game:{id}")));
@@ -3255,8 +3241,7 @@ impl Library {
     }
 
     fn add_shortcut(&mut self, ctx: &mut Ctx, id: AppId, g: &InstalledGame) {
-        let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
-        match crate::links::desktop_shortcut(id, &g.name, crate::links::game_icon(owned, &g.install_dir)) {
+        match crate::links::desktop_shortcut(id, &g.name) {
             Ok(_) => ctx.toast(t!("Shortcut added to your desktop")),
             Err(e) => ctx.toast(e),
         }
@@ -4100,7 +4085,7 @@ impl InstallDialog {
             libraries.push(default);
         }
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app));
-        let choose_platform = cfg!(not(windows)) && owned.is_some_and(|o| client::download::has_build(o, "linux") && client::download::has_build(o, "windows"));
+        let choose_platform = owned.is_some_and(|o| client::download::has_build(o, "linux") && client::download::has_build(o, "windows"));
         // Pick the library with the most free space.
         let library = libraries.iter().max_by_key(|l| fs4_free(l).unwrap_or(0)).cloned().unwrap_or_default();
         Self { app, libraries, library, desktop: true, platform: "windows".into(), choose_platform }
@@ -4174,15 +4159,12 @@ fn custom_menu_items(ui: &mut Ui, t: &Theme, ctx: &Ctx, g: &CustomGame) -> Optio
     item(ui, icons::PLAY, t!("Play"), MenuAct::Play);
     w::menu_separator(ui, t);
     item(ui, icons::FOLDER, t!("Browse local files"), MenuAct::Browse);
-    #[cfg(not(windows))]
     if client::non_steam_uses_proton(&g.exe) {
         if client::non_steam_compat_data(&g.exe, g.steam_app_id).is_some() {
             item(ui, icons::FOLDER, t!("Browse Proton prefix"), MenuAct::BrowsePrefix);
         }
         proton_submenu(ui, t, ctx, g.id, g.steam_app_id.unwrap_or(g.id));
     }
-    #[cfg(windows)]
-    let _ = (ctx, g);
     item(ui, icons::SLIDERS, t!("Properties…"), MenuAct::Properties);
     w::menu_separator(ui, t);
     if w::menu_item_tinted(ui, t, icons::TRASH, t!("Remove from library"), Some(t.danger)).clicked() {
@@ -4202,7 +4184,6 @@ fn is_game_kind(kind: &str) -> bool {
 /// installed Proton builds for this game only. Games with a Linux build also
 /// get "Native", the default for them. `steam_id` is the id Steam knows it by,
 /// for the name of the default.
-#[cfg(not(windows))]
 fn proton_submenu(ui: &mut Ui, t: &Theme, ctx: &Ctx, id: AppId, steam_id: AppId) {
     let builds = client::proton_builds();
     // (runs natively without a choice, the Windows build is installed too)

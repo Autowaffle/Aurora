@@ -16,7 +16,6 @@ pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
 mod launch;
-#[cfg(not(windows))]
 pub mod shaders;
 mod installscript;
 pub mod market;

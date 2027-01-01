@@ -2,20 +2,19 @@
 //! `crates/steamclient/src/overlay`).
 //!
 //! A game whose frames go through our steamclient DLL's graphics hook
-//! (D3D11, D3D12, D3D9, OpenGL, or Vulkan) connects to `<ipc pipe>-overlay`
-//! with its launch token (on Linux, where Proton games can't reach a Linux
-//! named pipe, to a loopback TCP port instead). Each accepted connection
+//! (D3D11, D3D12, D3D9, OpenGL, or Vulkan) connects to a loopback TCP port
+//! with its launch token. Each accepted connection
 //! becomes a [`Conn`] the UI picks up with [`take_new`]: it runs the overlay
 //! UI for that game and sends frames back with [`Conn::send`].
 
 #[path = "../../steamclient/src/overlay/wire.rs"]
 pub mod wire;
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 #[path = "../../steamclient/src/overlay/util.rs"]
 mod util;
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 #[path = "../../steamclient/src/overlay/vulkan.rs"]
 mod overlay_vulkan;
 
@@ -204,33 +203,8 @@ pub fn has_new() -> bool {
     !NEW.lock().unwrap().is_empty()
 }
 
-/// Accept overlay connections on `<pipe>-overlay`. `app_for` checks a
-/// launch token (the same tokens as the steamclient pipe).
-#[cfg(windows)]
-pub async fn accept(pipe: String, app_for: impl Fn(&str) -> Option<AppId> + Send + Sync + 'static) {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let name = wire::pipe_name(&pipe);
-    let app_for: Arc<dyn Fn(&str) -> Option<AppId> + Send + Sync> = Arc::new(app_for);
-    let mut first = true;
-    loop {
-        let server = match ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true).create(&name) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("overlay pipe {name}: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        first = false;
-        if server.connect().await.is_err() {
-            continue;
-        }
-        tokio::spawn(serve(server, app_for.clone()));
-    }
-}
 
 /// Accept overlay connections from Proton games on a loopback socket.
-#[cfg(not(windows))]
 pub async fn accept_tcp(listener: tokio::net::TcpListener, app_for: impl Fn(&str) -> Option<AppId> + Send + Sync + 'static) {
     let app_for: Arc<dyn Fn(&str) -> Option<AppId> + Send + Sync> = Arc::new(app_for);
     loop {

@@ -490,8 +490,6 @@ impl Overlay {
                 self.checked = None;
                 self.foreground_check = None;
                 self.passthrough = None;
-                #[cfg(windows)]
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 repaint_fallback(ctx);
                 true
             }
@@ -564,64 +562,11 @@ impl Overlay {
     }
 }
 
-#[cfg(windows)]
-fn foreground_window() -> isize {
-    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize }
-}
 #[cfg(target_os = "linux")]
 fn foreground_window() -> isize {
     x11::active_window().map(|w| w as isize).unwrap_or(0)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
-fn foreground_window() -> isize {
-    0
-}
 
-/// Check whether a Windows executable path is strictly inside `dir` (respecting
-/// path-component boundaries so `C:\Games\App` never matches `C:\Games\App2\...`).
-#[cfg(any(windows, test))]
-fn win_exe_in_dir(exe: &str, dir: &str) -> bool {
-    let exe = exe.to_lowercase().replace('/', "\\");
-    let dir = dir.to_lowercase().replace('/', "\\");
-    let trimmed = dir.trim_end_matches('\\');
-    if trimmed.is_empty() {
-        return false;
-    }
-    let prefix = format!("{trimmed}\\");
-    exe.starts_with(&prefix)
-}
-
-/// The focused window belongs to a program inside `dir` (the game's folder).
-#[cfg(windows)]
-fn foreground_is_in(dir: &std::path::Path) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 || pid == std::process::id() {
-            return false;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return false;
-        }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
-        CloseHandle(process);
-        if !ok {
-            return false;
-        }
-        let exe = String::from_utf16_lossy(&buf[..len as usize]);
-        win_exe_in_dir(&exe, &dir.display().to_string())
-    }
-}
 #[cfg(target_os = "linux")]
 fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
     let our_pid = std::process::id();
@@ -670,10 +615,6 @@ fn foreground_is_in(dir: &std::path::Path) -> bool {
     }
     process_in(pid, dir)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
-fn foreground_is_in(_: &std::path::Path) -> bool {
-    false
-}
 
 /// A process runs from `dir`: its executable, working directory or any
 /// command-line argument (Wine paths too) is inside it.
@@ -706,20 +647,12 @@ fn wine_to_unix(p: &str) -> String {
     }
 }
 
-#[cfg(windows)]
-fn give_focus(window: isize) {
-    if window != 0 {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window as _) };
-    }
-}
 #[cfg(target_os = "linux")]
 fn give_focus(window: isize) {
     if window != 0 {
         x11::activate(window as u32);
     }
 }
-#[cfg(not(any(windows, target_os = "linux")))]
-fn give_focus(_: isize) {}
 
 /// The few X11 calls the overlay needs, on one shared connection.
 #[cfg(target_os = "linux")]
@@ -1115,9 +1048,6 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         return;
     }
     let viewport = overlay_viewport();
-    // Not true fullscreen on Windows: Windows turns a window that exactly covers
-    // the screen into exclusive fullscreen, which drops transparency (the game
-    // went black). One pixel short keeps it a normal see-through window.
     // On Linux (especially GNOME Wayland), compositors ignore `with_position`
     // and clamp undecorated floating windows, so request fullscreen directly so
     // the fallback overlay fills the screen without needing manual maximize.
@@ -1128,7 +1058,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         .with_transparent(true)
         .with_always_on_top()
         .with_position(egui::pos2(0.0, 0.0))
-        .with_inner_size(monitor - egui::vec2(0.0, 1.0))
+        .with_inner_size(monitor)
         .with_mouse_passthrough(!active)
         .with_taskbar(false);
     #[cfg(target_os = "linux")]
@@ -1143,8 +1073,6 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // minimized or behind the game.
     app.overlay.fallback_vp_active = true;
     if !ctx.embed_viewports() {
-        #[cfg(windows)]
-        let builder = builder.with_visible(false).with_active(false);
         let ptr = AppPtr(app);
         ctx.show_viewport_deferred(viewport, builder, move |ui, _class| {
             let app = unsafe { &mut *ptr.get() };
@@ -1159,8 +1087,6 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             }
             let active = app.overlay.open;
             let opened_now = active && !app.overlay.focused;
-            #[cfg(windows)]
-            let first_frame = app.overlay.passthrough.is_none();
             if app.overlay.passthrough != Some(!active) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!active));
                 app.overlay.passthrough = Some(!active);
@@ -1241,11 +1167,6 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                 app.overlay.close();
             }
             app.overlay.pending = actions;
-            #[cfg(windows)]
-            if first_frame && (!was_open || app.overlay.open) {
-                // eframe applies visibility after presenting this first frame.
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            }
             if opened_now && app.overlay.open {
                 #[cfg(target_os = "linux")]
                 if !crate::hyprland::is_available() {
@@ -1265,10 +1186,6 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
         });
-        #[cfg(windows)]
-        if app.overlay.passthrough.is_none() {
-            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::RequestPaintWhileHidden);
-        }
         return;
     }
     let opened_now = active && !app.overlay.focused;
@@ -1347,12 +1264,6 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
 
 /// Local time as HH:MM.
 fn clock() -> String {
-    #[cfg(windows)]
-    {
-        let mut st = unsafe { std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>() };
-        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
-        format!("{:02}:{:02}", st.wHour, st.wMinute)
-    }
     // Local time, not UTC.
     #[cfg(target_os = "linux")]
     {
@@ -1361,15 +1272,9 @@ fn clock() -> String {
         unsafe { libc::localtime_r(&now, &mut tm) };
         format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) % 86_400;
-        format!("{:02}:{:02}", s / 3600, (s / 60) % 60)
-    }
 }
 
 const STRIP: f32 = 76.0;
-
 
 fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let full = ui.max_rect();
@@ -1482,7 +1387,6 @@ fn strip_button(ui: &mut Ui, t: &Theme, icon: &str, label: &str, on: bool, badge
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
-
 
 fn steam_pages_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut Vec<Action>) {
     let screen = ctx.content_rect();
@@ -2300,20 +2204,6 @@ fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                     );
                 });
         });
-}
-
-#[cfg(test)]
-mod win_path_tests {
-    use super::win_exe_in_dir;
-
-    #[test]
-    fn respects_path_component_boundaries() {
-        assert!(win_exe_in_dir(r"C:\Games\App\game.exe", r"C:\Games\App"));
-        assert!(win_exe_in_dir(r"c:/games/app/sub/game.exe", r"C:\Games\App\"));
-        assert!(!win_exe_in_dir(r"C:\Games\App2\game.exe", r"C:\Games\App"));
-        assert!(!win_exe_in_dir(r"C:\Games\App", r"C:\Games\App"));
-        assert!(!win_exe_in_dir(r"C:\Games\App\game.exe", ""));
-    }
 }
 
 fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {

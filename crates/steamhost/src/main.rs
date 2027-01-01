@@ -1,9 +1,4 @@
-//! Host Valve's own steamclient (`linux64/steamclient.so` on Linux,
-//! `steamclient64.dll` on Windows) as the global Steam instance, with no
-//! steamui and no steamwebhelper.
-//!
-//! The installed library supplies the engine. Profile forwarding on verified
-//! Windows builds redirects one dispatch call in this process's memory.
+//! Host Valve's installed linux64/steamclient.so without the desktop UI.
 //!
 //! `steamhost probe <steam-root>`        become the global instance and name
 //!                                       the interfaces the getters return
@@ -13,12 +8,9 @@
 //! `steamhost serve <steam-root>`        sign in, then serve games until
 //!                                       stdin closes
 
-#[cfg(any(target_os = "linux", windows))]
 mod engine;
-#[cfg(any(target_os = "linux", windows))]
 mod sys;
 
-#[cfg(any(target_os = "linux", windows))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     sys::ensure_quiet_flags(&args);
@@ -45,10 +37,4 @@ fn main() {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     sys::quit(status)
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn main() {
-    eprintln!("steamhost only runs on Linux and Windows");
-    std::process::exit(1);
 }

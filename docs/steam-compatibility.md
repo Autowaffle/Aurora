@@ -18,33 +18,31 @@ available. On Linux, the official-client setting overrides that default.
 Water asks for confirmation the first time it starts each detected anti-cheat
 game through the host. Continuing saves that acknowledgement for the game.
 
-## 1. Our steamclient (games without anti-cheat)
+## Proton game libraries
 
-A game's `steam_api64.dll` never talks to Steam itself. It loads the
-`steamclient64.dll` named in
-`HKCU\Software\Valve\Steam\ActiveProcess\SteamClientDll64`, checks that the
-process in `ActiveProcess\pid` is alive, then uses Steam's C++ interfaces.
+Water runs on Linux. The `steamclient` crate builds two DLLs loaded by games
+inside Proton. The launcher uses a separate Steam compatibility directory
+and passes a per-launch token to the game. The libraries communicate with
+Water over loopback TCP. Native Linux games use the installed Steam engine.
 
-`crates/steamclient` is a Rust replacement for that DLL (same 41 exports as
-Valve's). For a launch, Water:
+### Building the Proton libraries
 
-1. registers a one-time token on its pipe (`\\.\pipe\steaminrust-<pid>-…`);
-2. points `SteamClientDll64` (64-bit games) or `SteamClientDll` (32-bit
-   games) at its DLL, sets `pid` to itself and
-   `ActiveUser` to your account (old values are saved);
-3. starts the game with `SteamAppId`, `SteamGameId`, `SteamClientLaunch=1`
-   and `STEAMINRUST_IPC=<pipe>|<token>`;
-4. puts Valve's DLL path back as soon as the game has connected (or after
-   5 minutes, for games that never use Steam), and the rest when the game
-   closes. Values the official client
-   changed in between are left alone. A crash is repaired at the next
-   sign-in.
+Install both MinGW-w64 GCC cross-compilers on Linux. CI uses MinGW-w64 11
+from Ubuntu 24.04's `gcc-mingw-w64-x86-64` and `gcc-mingw-w64-i686` packages.
+Ubuntu 22.04's MinGW-w64 8 lacks `GetHostNameW@8` for the 32-bit build.
 
-The DLL answers from what the app sends over the pipe, using the app's own
-connection to Steam. Loaded into any process **without** the token (for
-example a game the official client starts while the registry briefly points
-at us), it loads Valve's real `steamclient64.dll` and forwards every call, so
-that game talks to real Steam.
+From the repository root run
+
+```sh
+rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
+tools/build-proton-client.sh
+```
+
+This puts `steamclient32.dll` and `steamclient64.dll` next to the release
+binary in `target/release/`. You can skip this step to use the desktop app
+or play through the installed Steam engine.
+
+### Steamworks interfaces
 
 Interface layouts were read from the flat-API wrappers
 (`SteamAPI_ISteamX_Method` → `call [vtable+offset]`) of the `steam_api.dll`
@@ -62,9 +60,7 @@ number; the tables keep the longest list. Versions older than all of these
 
 ### 32-bit games
 
-The same crate builds for `i686-pc-windows-gnu` (needs a 32-bit MinGW, e.g.
-WinLibs i686; `tools/package.ps1` ships it as `steamclient32.dll` when one is
-on PATH or in `SIR_MINGW32`). 32-bit games call interface methods with
+32-bit games call interface methods with
 `thiscall`: `this` in ECX, arguments on the stack, popped by the method. The
 DLL keeps one C implementation for both: on x86 every vtable slot is a small
 trampoline generated at start-up that copies the arguments, calls the C
@@ -74,18 +70,6 @@ Those byte counts come from the flat-API thunks of a 32-bit `steam_api.dll`
 (32-bit, SDK ~1.50) starts signed in, with its stats, and the Spacewar probe
 built for 32-bit passes the same checks as 64-bit (stats, auth tickets
 validated by Steam, encrypted tickets, lobbies).
-
-Build it by hand:
-
-```
-rustup target add i686-pc-windows-gnu
-set CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER=<mingw32>\bin\i686-w64-mingw32-gcc.exe
-cargo build -p steamclient --target i686-pc-windows-gnu
-```
-
-While developing, the launcher also finds
-`target/i686-pc-windows-gnu/<profile>/steamclient.dll` next to
-`target/<profile>/water.exe`.
 
 ### What works
 
@@ -302,7 +286,7 @@ While developing, the launcher also finds
   `+connect_lobby`) isn't wired to Water's friends list yet; join from
   the game's own lobby browser.
 
-## 2. Anti-cheat and the official Steam fallback
+## Anti-cheat and the official Steam fallback
 
 Detected anti-cheat games use Valve's engine through the windowless host or
 the official Steam client. The headless launch warning covers launch failures,
@@ -318,46 +302,13 @@ Detection (`launch::anti_cheat`), safe side when unsure:
   "anticheat" in it;
 - an install folder that can't be read.
 
-How the Windows official Steam fallback runs:
-
-1. Valve's DLL path is put back in the registry first, if a swap is active.
-2. Steam is found through `HKCU\Software\Valve\Steam\SteamExe`. If it isn't
-   running, `steam.exe -silent` starts it in the background and Water
-   waits for it (`ActiveProcess\pid` alive).
-3. **Auto sign-in.** Before starting Steam, Water makes it sign in to
-   the same account as Water, the way Steam does after you pick an
-   account in its list: `AutoLoginUser` in the registry, `AutoLogin "1"` for
-   that account in `config/loginusers.vdf`, and Steam's "Ask which account
-   to use each time Steam starts" off (`AlwaysShowUserChooser` in
-   `config/config.vdf`). These changes are temporary. The values they
-   replace are saved first (`steam-sign-in-restore.json` in Water's
-   config folder). `AutoLoginUser` goes back as soon as Steam has signed in.
-   The two files go back once Steam has closed, because Steam rewrites them
-   when it exits: a background watcher does it while Water runs, and
-   the next Water sign-in does it otherwise. A value you changed
-   yourself in the meantime is left alone. This only works for accounts the
-   official client already remembers ("Remember me"); Water never
-   passes your password or tokens to it. If Steam is already open at its
-   account picker or sign-in window, nobody is signed in, so it's restarted
-   signed in to the account. If it still isn't signed in
-   (`ActiveProcess\ActiveUser` stays 0), you get a message asking you to sign
-   in to the Steam window.
-4. `steam.exe -applaunch <appid> <args>` starts the game.
-5. Water follows `HKCU\Software\Valve\Steam\Apps\<appid>\Running` to
-   show the game as running and when it closes. It doesn't send its own
-   "playing" status (Steam does, and two would clash) and doesn't sync the
-   cloud (Steam does). Stop closes processes running from the game folder.
-
-The official client keeps running afterwards, like after any Steam launch.
-
-Messages you may see: "Steam isn't installed" (install it from
-store.steampowered.com), "Steam is running but not signed in", "Steam didn't
-start the game" (Steam may be showing an update or EULA prompt).
+Water finds the official Steam client on the PATH or in the Steam folder.
+It starts Steam in the background if needed, waits for sign-in, and then
+requests the game with `-applaunch`. Steam manages its own account selection.
 
 ## Testing
 
-- `cargo test --workspace` covers layouts, schema parsing, anti-cheat
-  detection and callback structs.
+- `cargo test --workspace --exclude steamclient` runs the Linux tests.
 - `crates/steamclient/examples/probe.rs`: a fake game that loads a real
   `steam_api64.dll` (or `steam_api.dll` when built for 32-bit) and prints
   what Steam answers. `--lobby`, `--ticket`, `--extras` (leaderboards,
