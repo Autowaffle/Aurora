@@ -18,6 +18,7 @@ mod overlay;
 mod shell;
 mod taskbar;
 mod theme_renderer;
+mod update;
 #[cfg(target_os = "linux")]
 mod hyprland;
 mod tray;
