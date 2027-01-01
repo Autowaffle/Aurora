@@ -1,7 +1,7 @@
 # Releases happen when the version goes up: bump `version` in Cargo.toml and
 # push to main. If there is no tag vX.Y.Z for that version yet, this builds
 #   - Linux: Water-Linux-x86_64.tar.gz (+ .sha256), an AppImage (+ .zsync + .sha256), an Arch package, a .deb, an RPM and an experimental Flatpak
-# Pushes without a version bump only need the separate Build workflow.
+# Use the manual Build workflow for PR checks and test artifacts.
 #
 # Run it by hand (Actions → Release → Run workflow) to build the files; on
 # main it publishes only if the version isn't released yet. Run by hand on

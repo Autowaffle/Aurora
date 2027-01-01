@@ -11,10 +11,12 @@ Thanks for helping! A few things keep the project easy to work on.
   - `perf:`, `ui:`, `i18n:` (translations), `docs:`, `chore:`, `ci:`, `refactor:`, `test:`
   - Add `!` for breaking changes: `feat!: …`
 - PRs are **squash-merged**, so the title is what ends up in the history.
-- CI builds on Linux and runs `cargo test --locked --workspace --exclude steamclient --lib --bins`.
-  The [Proton libraries](docs/steam-compatibility.md#building-the-proton-libraries) are cross-compiled separately.
-- Every merge to `main` produces a test build (Linux tarball) on the
-  workflow run's page, so you can try your change before it's released.
+- When the PR is ready, open [Actions → Build](https://github.com/Autowaffle/Water/actions/workflows/build.yml),
+  click **Run workflow**, and select the PR's branch. Run it again after
+  pushing any new commits. Both `proton / build` and `linux` must pass on
+  the latest commit before merging.
+- The workflow cross-compiles the [Proton libraries](docs/steam-compatibility.md#building-the-proton-libraries),
+  builds and tests Water, and uploads a Linux tarball to the run's page.
 
 ## Releases (maintainers)
 
