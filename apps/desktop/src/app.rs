@@ -238,6 +238,7 @@ pub struct SteamApp {
     pub local: LocalState,
     local_tx: mpsc::Sender<LocalState>,
     local_rx: mpsc::Receiver<LocalState>,
+    updates: mpsc::Receiver<crate::update::Notice>,
     pub registry: Registry,
     pub prefs: Prefs,
     pub saved: Vec<SavedAccount>,
@@ -459,6 +460,8 @@ impl SteamApp {
             bigpicture.enter(&cc.egui_ctx);
         }
         let (local_tx, local_rx) = mpsc::channel();
+        let repaint = cc.egui_ctx.clone();
+        let updates = crate::update::start(rt.handle(), move || repaint.request_repaint_of(egui::ViewportId::ROOT));
         let mut app = Self {
             _rt: rt,
             client,
@@ -467,6 +470,7 @@ impl SteamApp {
             local,
             local_tx,
             local_rx,
+            updates,
             registry,
             prefs,
             saved,
@@ -560,6 +564,11 @@ impl SteamApp {
             self.local = l;
         }
         let now = ctx.input(|i| i.time);
+        while let Ok(notice) = self.updates.try_recv() {
+            // Longer than a chat toast: it says what to do next.
+            let (title, body) = notice.text();
+            self.toasts.push(Toast { title, body, until: now + 20.0 });
+        }
         while let Ok(e) = self.events.try_recv() {
             // Toast-worthy things are decided before state changes.
             if let Event::Message(m) = &e {

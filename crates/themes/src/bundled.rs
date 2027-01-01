@@ -391,7 +391,7 @@ fn write_bundled_theme(themes_dir: &Path, bundled: &BundledTheme) -> Result<(), 
 /// Returns `true` if `installed` is strictly older than `bundled`.
 /// Empty installed versions are treated as older; unparseable non-empty custom
 /// version strings are conservatively treated as not older.
-pub(crate) fn is_older_version(installed: &str, bundled: &str) -> bool {
+pub fn is_older_version(installed: &str, bundled: &str) -> bool {
     let installed = installed.trim();
     let bundled = bundled.trim();
     if installed.is_empty() {

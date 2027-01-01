@@ -2849,3 +2849,9 @@
 "Recent searches" = "Recherches récentes"
 "Loading suggestions…" = "Chargement des suggestions…"
 "Search for a game…" = "Rechercher un jeu…"
+
+# Updates
+"Water update installed" = "Mise à jour de Water installée"
+"Quit and reopen Water to use version {version}." = "Quittez puis rouvrez Water pour utiliser la version {version}."
+"Water update available" = "Mise à jour de Water disponible"
+"Download version {version} from the releases page." = "Téléchargez la version {version} depuis la page des versions."
