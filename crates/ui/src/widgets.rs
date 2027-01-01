@@ -1225,19 +1225,28 @@ pub fn active_fill(t: &Theme) -> Color32 {
 /// text, the others the neutral control fill.
 pub fn nav_tab_icon(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, selected: bool, height: f32) -> Response {
     // Laid out without a color, so the state color below applies.
-    let fs = if height >= 48.0 { 13.5 } else { 13.0 };
+    let main = height >= 48.0;
+    let fs = if main { 14.0 } else { 13.0 };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_medium(fs), Color32::PLACEHOLDER);
-    let icon_w = if icon.is_some() { 22.0 } else { 0.0 };
+    let icon_w = if icon.is_none() { 0.0 } else if label.is_empty() { 14.0 } else { 22.0 };
     let w = galley.size().x + 24.0 + icon_w;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
     let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.15);
     let pill = Rect::from_center_size(rect.center(), vec2(w, height.min(CONTROL_LG)));
-    let fill = mix(mix(t.raised, t.surface_hover, hover), active_fill(t), sel);
+    let fill = if main {
+        t.surface_hover.gamma_multiply(hover)
+    } else {
+        mix(mix(t.raised, t.surface_hover, hover), active_fill(t), sel)
+    };
     let selected_color = if t.widget_style == WidgetStyle::Adwaita { t.text } else { t.accent_text() };
     let color = mix(mix(t.text_dim, t.text, hover), selected_color, sel);
     let p = ui.painter();
     p.rect_filled(pill, t.corner_small(), fill);
+    if main && sel > 0.0 {
+        let line = Rect::from_center_size(rect.center_bottom() - vec2(0.0, 2.0), vec2((w - 12.0) * sel, 3.0));
+        p.rect_filled(line, CornerRadius::same(2), t.accent.gamma_multiply(sel));
+    }
     let mut x = pill.left() + 12.0;
     if let Some(i) = icon {
         p.text(pos2(x + 7.0, pill.center().y), Align2::CENTER_CENTER, i, font(15.0), color);
@@ -1351,6 +1360,16 @@ pub fn search(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, width: f32
     search_sized(ui, t, value, hint, width, 32.0)
 }
 
+/// Register one primary search field per page. Leave dialogs and popups alone.
+pub fn search_shortcut(ui: &Ui, response: Response) -> Response {
+    if !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.top_modal_layer().is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+    {
+        response.request_focus();
+    }
+    response.on_hover_text("Ctrl+F")
+}
+
 /// [`search`] at another height.
 pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, width: f32, height: f32) -> Response {
     let height = control_height(t, height);
@@ -1365,7 +1384,7 @@ pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, widt
     let clear_w = if value.is_empty() { 0.0 } else { 26.0 };
     let field = Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(rect.right() - 12.0 - clear_w, rect.bottom()));
     // A child, so the narrower field doesn't pull the cursor back inside the box.
-    let resp = ui.new_child(egui::UiBuilder::new().max_rect(field)).put(
+    let mut resp = ui.new_child(egui::UiBuilder::new().max_rect(field)).put(
         field,
         egui::TextEdit::singleline(value)
             .hint_text(text(hint, 13.5, t.text_faint))
@@ -1384,8 +1403,10 @@ pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, widt
         let c = pos2(rect.right() - 20.0, rect.center().y);
         let x = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), resp.id.with("clear"), Sense::click());
         ui.painter().text(c, Align2::CENTER_CENTER, crate::icons::X, font(12.0), if x.hovered() { t.text } else { t.text_faint });
-        if x.clicked() {
+        if x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(i18n::t!("Clear")).clicked() {
             value.clear();
+            resp.mark_changed();
+            resp.request_focus();
         }
     }
     resp
@@ -1457,11 +1478,12 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
     }
     let p = ui.painter();
     if !installed {
-        p.rect_filled(img, r, Color32::from_black_alpha(90));
+        p.rect_filled(img, r, Color32::from_black_alpha((48.0 * (1.0 - hover)) as u8));
     }
     if hover > 0.0 {
         p.rect_stroke(img, r, Stroke::new(1.5, t.accent.gamma_multiply(hover)), StrokeKind::Outside);
     }
+    focus_ring(ui, t, &resp, img);
     if installed {
         let c = img.left_bottom() + vec2(14.0, -14.0);
         p.circle_filled(c, 7.0, Color32::from_black_alpha(160));
@@ -1809,6 +1831,34 @@ pub fn markup_label(ui: &mut Ui, text: &str, size: f32, color: Color32) -> Respo
 
 #[cfg(test)]
 mod markup_tests {
+
+    #[test]
+    fn primary_search_shortcut_focuses_field_and_clear_keeps_focus() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let theme = crate::Theme::water();
+        let mut value = "portal".to_string();
+        let mut frame = |events| {
+            let mut result = None;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let clear = ui.cursor().min + egui::vec2(180.0, 16.0);
+                let response = super::search(ui, &theme, &mut value, "Search", 200.0);
+                let response = super::search_shortcut(ui, response);
+                result = Some((response.has_focus(), response.changed(), clear));
+            }).drop_without_applying_deltas();
+            result.unwrap()
+        };
+        let (_, _, pos) = frame(vec![]);
+        let (focused, _, _) = frame(vec![Event::Key {
+            key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND,
+        }]);
+        assert!(focused);
+        let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![Event::PointerMoved(pos), click(true)]);
+        let (focused, changed, _) = frame(vec![click(false)]);
+        assert!(focused && changed && value.is_empty());
+    }
 
     #[test]
     fn search_leaves_the_cursor_after_its_box() {
