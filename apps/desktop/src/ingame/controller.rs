@@ -39,6 +39,28 @@ pub struct Controller {
     holding: bool,
     /// The last place the highlight was fully in view.
     in_view: Option<Pos2>,
+    /// A dropdown is open: the D-pad steps through it and nothing else.
+    pub in_popup: bool,
+}
+
+/// Keep focus inside an open dropdown or menu; true while one is. Call during
+/// a frame, then move with Tab and Shift+Tab: egui's arrow keys also reach
+/// what's underneath.
+pub fn hold_focus_in_popup(ctx: &egui::Context) -> bool {
+    if !egui::Popup::is_any_open(ctx) {
+        return false;
+    }
+    let popup = ctx.memory(|m| m.layer_ids().find(|l| l.order == egui::Order::Foreground && m.areas().visible_last_frame(l)));
+    let Some(popup) = popup else { return false };
+    ctx.memory_mut(|m| m.set_modal_layer(popup));
+    // The button that opened it lets go, so Tab starts inside.
+    let below = ctx.memory(|m| m.focused()).filter(|id| ctx.read_response(*id).is_some_and(|r| r.layer_id.order < popup.order));
+    if let Some(id) = below
+        && !ctx.text_edit_focused()
+    {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    true
 }
 
 impl Controller {
@@ -87,9 +109,9 @@ impl Controller {
         // Nothing moved in the time before the stick did.
         let seconds = if self.moving { seconds.min(0.05) } else { 1.0 / 60.0 };
         self.moving = active;
-        let key = |key, events: &mut Vec<Event>| {
+        let key = |key, modifiers, events: &mut Vec<Event>| {
             for pressed in [true, false] {
-                events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::default() });
+                events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
             }
         };
         let click = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() };
@@ -116,13 +138,24 @@ impl Controller {
                         Dir::Left => Key::ArrowLeft,
                         Dir::Right => Key::ArrowRight,
                     };
+                    let back = matches!(dir, Dir::Up | Dir::Left);
                     // With nothing highlighted yet, Tab picks the first item.
-                    key(if highlighted.is_some() { arrow } else { Key::Tab }, events);
+                    match (self.in_popup, highlighted) {
+                        (true, _) => key(Key::Tab, if back { Modifiers::SHIFT } else { Modifiers::NONE }, events),
+                        (false, Some(_)) => key(arrow, Modifiers::NONE, events),
+                        (false, None) => key(Key::Tab, Modifiers::NONE, events),
+                    }
                 }
                 Tap::Confirm(down) => {
                     if self.highlighting {
-                        if down {
-                            key(Key::Enter, events);
+                        match highlighted.filter(|_| self.in_popup) {
+                            // A real click: a dropdown closes on one, not on Enter.
+                            Some(item) if down => {
+                                let at = item.center();
+                                events.extend([Event::PointerMoved(at), click(at, true), click(at, false)]);
+                            }
+                            None if down => key(Key::Enter, Modifiers::NONE, events),
+                            _ => {}
                         }
                     } else if down || self.holding {
                         let at = *self.pointer.get_or_insert_with(|| (screen / 2.0).to_pos2());
@@ -222,6 +255,43 @@ mod tests {
         assert!(controller.highlighting);
         tap(&mut controller, pad(Some(Dir::Right), 0.0, false));
         assert_eq!(tap(&mut controller, pad(None, 0.0, true)), [1]);
+    }
+
+    #[test]
+    fn the_dpad_stays_inside_an_open_dropdown() {
+        let (ctx, mut controller) = (egui::Context::default(), Controller::default());
+        let mut picked = 0;
+        let mut run = |controller: &mut Controller, dpad, confirm| {
+            for p in [pad(dpad, 0.0, confirm), pad(None, 0.0, false), pad(None, 0.0, false)] {
+                controller.set(p, Instant::now());
+                let highlighted = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.rect);
+                let mut events = Vec::new();
+                controller.step(Instant::now(), 0.016, SCREEN, highlighted, &mut events);
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), events, ..Default::default() };
+                let mut output = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ComboBox::from_id_salt("box").show_ui(ui, |ui| {
+                            for i in 0..3 {
+                                ui.selectable_value(&mut picked, i, format!("Option {i}"));
+                            }
+                        });
+                        for i in 0..6 {
+                            let _ = ui.button(format!("A button underneath, number {i}"));
+                        }
+                    });
+                    controller.in_popup = controller.highlighting && hold_focus_in_popup(ui.ctx());
+                });
+                output.textures_delta.clear();
+            }
+            (picked, egui::Popup::is_any_open(&ctx))
+        };
+        run(&mut controller, None, false);
+        run(&mut controller, Some(Dir::Down), false); // Highlights the box.
+        assert!(run(&mut controller, None, true).1, "A opens it");
+        for _ in 0..3 {
+            run(&mut controller, Some(Dir::Down), false);
+        }
+        assert_eq!(run(&mut controller, None, true), (2, false));
     }
 
     #[test]

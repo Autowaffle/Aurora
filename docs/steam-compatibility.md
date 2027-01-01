@@ -8,6 +8,12 @@ The game page shows how a Steam game will start. Water prefers the
 windowless host when online and with Steam's engine and the host helper
 available. On Linux, the official-client setting overrides that default.
 
+To choose a route for one game, open **Properties → General → Launch with**
+or **Compatibility → Launch with** in Big Picture. **Auto** follows the
+global setting and the game's usual launch rules. **Official Steam** sends
+that game's app ID to the full Steam client. Water starts Steam quietly if
+needed and closes it after the game exits only if Water started it.
+
 | Route | Steam features from |
 |---|---|
 | Windowless Steam host | The engine in your own Steam installation |
@@ -302,9 +308,10 @@ Detection (`launch::anti_cheat`), safe side when unsure:
   "anticheat" in it;
 - an install folder that can't be read.
 
-Water finds the official Steam client on the PATH or in the Steam folder.
-It starts Steam in the background if needed, waits for sign-in, and then
-requests the game with `-applaunch`. Steam manages its own account selection.
+Water finds Steam on the PATH or in the Steam folder. If Steam is closed,
+Water starts it with `-silent -applaunch <appid>` so the launch request survives
+startup. If Steam is already open, Water waits for sign-in before requesting the
+game. Water ignores setup processes marked `Install=1` while waiting for the game.
 
 ## Testing
 

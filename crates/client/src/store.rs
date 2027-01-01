@@ -52,7 +52,7 @@ fn fallback_config_dir() -> PathBuf {
     {
         // SAFETY: `getuid()` has no preconditions and never fails.
         let uid = unsafe { libc::getuid() };
-        PathBuf::from(format!("/tmp/steaminrust-{uid}"))
+        PathBuf::from(format!("/tmp/water-{uid}"))
     }
 }
 
@@ -63,11 +63,11 @@ fn resolve_config_dir(primary: Option<PathBuf>) -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    resolve_config_dir(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.config_dir().to_path_buf()))
+    resolve_config_dir(local::water_dirs().map(|d| d.config_dir().to_path_buf()))
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    let base = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+    let base = local::water_dirs()
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(fallback_config_dir);
     ensure_private_dir_at(dir, Some(&base))
@@ -410,7 +410,7 @@ trait SecretBackend {
 mod secrets {
     use super::SecretBackend;
 
-    const SERVICE: &str = "dev.SteamInRust.SteamInRust";
+    const SERVICE: &str = "io.github.autowaffle.Water";
 
     pub struct OsKeyring;
 
@@ -631,10 +631,10 @@ mod tests {
         crate::offline::write(&off, &vec![1u32, 2, 3]);
         assert_eq!(std::fs::metadata(&off).unwrap().permissions().mode() & 0o777, 0o600);
 
-        // Verify config_dir fallback never returns "." and enforces 0700 `/tmp/steaminrust-<uid>`!
+        // Verify config_dir fallback never returns "." and enforces 0700 `/tmp/water-<uid>`!
         let fb = resolve_config_dir(None);
         let uid = unsafe { libc::getuid() };
-        assert_eq!(fb, PathBuf::from(format!("/tmp/steaminrust-{uid}")));
+        assert_eq!(fb, PathBuf::from(format!("/tmp/water-{uid}")));
         assert_eq!(std::fs::metadata(&fb).unwrap().permissions().mode() & 0o777, 0o700);
 
         let _ = std::fs::remove_dir_all(&dir);

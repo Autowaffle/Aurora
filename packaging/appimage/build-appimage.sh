@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Package the prebuilt x86_64 Linux release archive into an AppImage with
-# Gear Lever / AppImageUpdate zsync update metadata.
+# Package the prebuilt x86_64 Linux release archive into an AppImage.
 #
 # Usage:
 #   build-appimage.sh LINUX_RELEASE_ARCHIVE OUTPUT.AppImage [VERSION]
@@ -23,7 +22,6 @@ appimagetool=${APPIMAGETOOL:-appimagetool}
 if [[ "$appimagetool" == */* ]]; then
     appimagetool=$(cd -- "$(dirname -- "$appimagetool")" && printf '%s/%s' "$PWD" "$(basename -- "$appimagetool")")
 fi
-update_info=${APPIMAGE_UPDATE_INFO:-"gh-releases-zsync|Autowaffle|Water|latest|Water-*-x86_64.AppImage.zsync"}
 id=io.github.autowaffle.Water
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -91,26 +89,15 @@ out_dir=$(cd -- "$(dirname -- "$output")" && pwd)
 out_name=$(basename -- "$output")
 out_abs="$out_dir/$out_name"
 
-# Run from out_dir so appimagetool writes the companion .zsync beside the AppImage.
+# Run from the output directory.
 (
     cd "$out_dir"
     ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" \
-        -u "$update_info" \
         "$appdir" \
         "$out_abs"
 )
 
 if [[ ! -s "$out_abs" ]]; then
     echo "AppImage was not created: $out_abs" >&2
-    exit 1
-fi
-# Under APPIMAGE_EXTRACT_AND_RUN=1, appimagetool 1.9.1 invokes zsyncmake from its
-# ephemeral extract directory, so the .zsync file is discarded on exit. Generate
-# it beside the AppImage whenever appimagetool did not leave one there.
-if [[ ! -s "$out_abs.zsync" ]]; then
-    zsyncmake -u "$out_name" -o "$out_abs.zsync" "$out_abs"
-fi
-if [[ ! -s "$out_abs.zsync" ]]; then
-    echo "AppImage zsync metadata was not created: $out_abs.zsync" >&2
     exit 1
 fi

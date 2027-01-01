@@ -4,7 +4,7 @@ use client::{Client, Command, Event, SavedAccount, State, state::Phase};
 use extensions::{Action, Env, Registry};
 use local::LocalState;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use ui::Theme;
@@ -35,6 +35,9 @@ pub struct Prefs {
     pub page: String,
     pub friends_open: bool,
     pub overlay_enabled: bool,
+    /// Outer window bounds in egui points: [x, y, width, height].
+    #[serde(default)]
+    pub overlay_windows: BTreeMap<String, [f32; 4]>,
     #[serde(default)]
     pub fps_counter: crate::builtin::settings::FpsCorner,
     #[serde(default)]
@@ -90,6 +93,8 @@ pub struct Prefs {
     /// Linux: a Proton forced for single games (their Manage menu).
     #[serde(default)]
     pub proton_per_app: std::collections::BTreeMap<model::AppId, String>,
+    /// Games set to Official Steam. Other games use Auto.
+    pub official_steam_apps: BTreeSet<model::AppId>,
     /// Games whose first-launch anti-cheat warning was accepted.
     pub anti_cheat_acknowledged: BTreeSet<model::AppId>,
     /// Linux: compile a game's shaders before it starts (Settings > Downloads).
@@ -156,6 +161,7 @@ impl Default for Prefs {
             page: "library".into(),
             friends_open: true,
             overlay_enabled: true,
+            overlay_windows: BTreeMap::new(),
             fps_counter: crate::builtin::settings::FpsCorner::Off,
             fps_high_contrast: false,
             show_whats_new: true,
@@ -179,6 +185,7 @@ impl Default for Prefs {
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
+            official_steam_apps: BTreeSet::new(),
             anti_cheat_acknowledged: BTreeSet::new(),
             precompile_shaders: true,
             gameplay_downloads: false,
@@ -416,6 +423,7 @@ impl SteamApp {
         }));
         client::set_proton_override(prefs.proton_override.clone());
         client::set_app_protons(prefs.proton_per_app.clone());
+        client::set_official_steam_apps(prefs.official_steam_apps.clone());
         client::set_anti_cheat_acknowledged(prefs.anti_cheat_acknowledged.clone());
         client::set_gameplay_downloads(prefs.gameplay_downloads);
         client::set_controller_settings(prefs.controller.clone());
@@ -894,6 +902,7 @@ impl SteamApp {
         }
         self.prefs.proton_override = client::proton_override();
         self.prefs.proton_per_app = client::app_protons();
+        self.prefs.official_steam_apps = client::official_steam_apps();
         self.prefs.gameplay_downloads = client::gameplay_downloads();
         self.prefs.controller = client::controller_settings();
         self.prefs.controller_bindings = client::app_bindings();
@@ -1345,6 +1354,7 @@ impl eframe::App for SteamApp {
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.tray.update_window_icon(frame);
         let mut actions = Vec::new();
         self.drain_events(ctx, &mut actions);
         self.handle_tray(ctx, frame, &mut actions);
@@ -1378,6 +1388,10 @@ impl eframe::App for SteamApp {
             }
         }
         crate::overlay::logic(self, ctx);
+        if self.overlay.commit_window_bounds(&mut self.prefs) && let Some(storage) = frame.storage_mut() {
+            eframe::set_value(storage, "prefs", &self.prefs);
+            storage.flush();
+        }
     }
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -1534,9 +1548,13 @@ impl eframe::App for SteamApp {
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
 
-        // Mouse back/forward buttons.
-        let (b, f) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
-        if !big_picture {
+        // Keep Alt+Arrow available to editors and modal controls while focused.
+        if !big_picture && !egui::Popup::is_any_open(&ctx) && ctx.memory(|m| m.top_modal_layer().is_none()) {
+            let keyboard = !ctx.egui_wants_keyboard_input();
+            let (b, f) = ctx.input_mut(|i| (
+                i.pointer.button_pressed(egui::PointerButton::Extra1) || keyboard && i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft),
+                i.pointer.button_pressed(egui::PointerButton::Extra2) || keyboard && i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight),
+            ));
             if b {
                 self.go_back();
             }
@@ -1826,6 +1844,7 @@ impl eframe::App for SteamApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.overlay.flush_window_bounds(&mut self.prefs);
         self.sync_client_preferences(true);
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
         self.prefs.ext_data = self.registry.save_all().into_iter().collect();
@@ -2010,6 +2029,27 @@ mod tests {
         let restored: Prefs = eframe::get_value(&storage, "prefs").expect("the preferences parse");
         assert_eq!(restored.controller_bindings, prefs.controller_bindings);
         assert_eq!(restored.scroll_speed, 2.5);
+    }
+
+    #[test]
+    fn official_steam_defaults_to_auto_and_round_trips() {
+        let mut prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.official_steam_apps.is_empty());
+        prefs.official_steam_apps.insert(123);
+        let restored: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.official_steam_apps, prefs.official_steam_apps);
+    }
+
+    #[test]
+    fn overlay_windows_are_optional_and_round_trip() {
+        let mut prefs: Prefs = serde_json::from_str(r#"{"overlay_enabled":false}"#).unwrap();
+        assert!(!prefs.overlay_enabled);
+        assert!(prefs.overlay_windows.is_empty());
+
+        prefs.overlay_windows.insert("friends".into(), [12.5, 80.0, 330.0, 600.0]);
+        let json = serde_json::to_string(&prefs).unwrap();
+        let restored: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.overlay_windows, prefs.overlay_windows);
     }
 
     #[test]

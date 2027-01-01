@@ -103,19 +103,38 @@ impl Library {
             let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
             ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
             ui.painter().rect_stroke(rect, t.corner(), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-            let img = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(244.0, 136.0));
-            match e.capsule.as_deref().or(e.header.as_deref()) {
-                Some(u) => w::image_or_skeleton(ui, t, img, u, t.corner_small()),
-                None => w::placeholder(ui, t, img, "", t.corner_small()),
+            let inner = rect.shrink(14.0);
+            let mut text = inner;
+            // Reserve the footer before laying out text. Small columns work
+            // better without a thumbnail than with a one-word-wide summary.
+            if inner.width() >= 390.0 {
+                let width = (inner.width() * 0.38).min(234.0);
+                let img = Rect::from_center_size(inner.left_center() + vec2(width * 0.5, 0.0), vec2(width, width * 9.0 / 16.0));
+                let fallback = model::art::header(id);
+                let url = e.capsule.as_deref().or(e.header.as_deref()).unwrap_or(&fallback);
+                w::image_or_skeleton(ui, t, img, url, t.corner_small());
+                text.min.x = img.right() + 16.0;
             }
-            let text = Rect::from_min_max(egui::pos2(img.right() + 16.0, rect.top() + 14.0), rect.max - vec2(14.0, 12.0));
-            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
-            c.label(w::text_bold(i18n::tr_dyn(e.kind.label()).to_uppercase(), 11.0, kind_color(t, e.kind)));
-            c.add(egui::Label::new(w::text_bold(&e.title, 17.0, t.text)).truncate());
-            c.add_space(2.0);
-            let summary: String = e.summary.chars().take(260).collect();
-            c.add(egui::Label::new(w::text(summary, 13.0, t.text_dim)).wrap());
-            let foot = Rect::from_min_max(egui::pos2(text.left(), rect.bottom() - 26.0), egui::pos2(text.right(), rect.bottom() - 8.0));
+            let foot = Rect::from_min_max(egui::pos2(text.left(), text.bottom() - 18.0), text.max);
+            text.max.y = foot.top() - 6.0;
+            let painter = ui.painter_at(text);
+            let color = kind_color(t, e.kind);
+            let kind = i18n::tr_dyn(e.kind.label()).to_uppercase();
+            let label = painter.text(text.min, Align2::LEFT_TOP, kind, w::font_bold(11.0), color);
+            let mut title = egui::text::LayoutJob::simple(e.title.clone(), w::font_bold(16.0), t.text, text.width());
+            title.wrap.max_rows = 2;
+            let title = painter.layout_job(title);
+            let title_pos = label.left_bottom() + vec2(0.0, 4.0);
+            let summary_pos = title_pos + vec2(0.0, title.size().y + 5.0);
+            painter.galley(title_pos, title, t.text);
+            let font = w::font(13.0);
+            let line = ui.fonts_mut(|f| f.row_height(&font));
+            let rows = ((text.bottom() - summary_pos.y) / line).floor() as usize;
+            if rows > 0 {
+                let mut summary = egui::text::LayoutJob::simple(e.summary.chars().take(300).collect(), font, t.text_dim, text.width());
+                summary.wrap.max_rows = rows;
+                painter.galley(summary_pos, painter.layout_job(summary), t.text_dim);
+            }
             let mut f = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(Layout::right_to_left(Align::Center)));
             f.label(w::text(format!("{}  {}", icons::THUMBS_UP, e.votes_up), 12.5, t.text_faint));
             f.label(w::text(format!("{}  {}", icons::CHAT, e.comments), 12.5, t.text_faint));

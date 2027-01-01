@@ -167,21 +167,24 @@ mod layer {
                 get_physical_device_memory_properties: unsafe { load_inst_fn(next_gipa, inst, c"vkGetPhysicalDeviceMemoryProperties") },
                 get_physical_device_surface_capabilities: unsafe { load_inst_fn(next_gipa, inst, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR") },
             };
-            INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, id);
+            let mut g = INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(key, id);
+            net::shared().revive();
         }
         res
     }
 
     unsafe extern "C" fn hooked_destroy_instance(instance: VkInstance, p_allocator: *const c_void) {
         let key = unsafe { dispatch_key(instance) };
-        let (id, empty) = {
+        let id = {
             let mut g = INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
-            (g.remove(&key), g.is_empty())
+            let id = g.remove(&key);
+            if g.is_empty() {
+                net::shared().shutdown();
+                input::wayland_surface_destroyed(0);
+            }
+            id
         };
-        if empty {
-            net::shared().shutdown();
-            input::wayland_surface_destroyed(0);
-        }
         if let Some(id) = id {
             unsafe { (id.destroy_instance)(instance, p_allocator) };
         }
@@ -666,8 +669,7 @@ mod layer {
 
     // ---- Khronos Loader Layer Interface v2 Entry Points --------------------
 
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn vkGetInstanceProcAddr(
+    unsafe extern "C" fn get_instance_proc_addr(
         instance: VkInstance,
         p_name: *const c_char,
     ) -> PFN_vkVoidFunction {
@@ -676,7 +678,7 @@ mod layer {
         }
         let name = unsafe { CStr::from_ptr(p_name) }.to_bytes();
         let intercepted: Option<*const ()> = match name {
-            b"vkGetInstanceProcAddr" => Some(vkGetInstanceProcAddr as *const ()),
+            b"vkGetInstanceProcAddr" => Some(get_instance_proc_addr as *const ()),
             b"vkCreateInstance" => Some(hooked_create_instance as *const ()),
             b"vkDestroyInstance" => Some(hooked_destroy_instance as *const ()),
             b"vkCreateXlibSurfaceKHR" => Some(hooked_create_xlib_surface as *const ()),
@@ -684,7 +686,7 @@ mod layer {
             b"vkCreateWaylandSurfaceKHR" => Some(hooked_create_wayland_surface as *const ()),
             b"vkDestroySurfaceKHR" => Some(hooked_destroy_surface as *const ()),
             b"vkCreateDevice" => Some(hooked_create_device as *const ()),
-            b"vkGetDeviceProcAddr" => Some(vkGetDeviceProcAddr as *const ()),
+            b"vkGetDeviceProcAddr" => Some(get_device_proc_addr as *const ()),
             b"vkDestroyDevice" => Some(hooked_destroy_device as *const ()),
             b"vkGetDeviceQueue" => Some(hooked_get_device_queue as *const ()),
             b"vkGetDeviceQueue2" => Some(hooked_get_device_queue2 as *const ()),
@@ -704,8 +706,7 @@ mod layer {
         next.and_then(|f| unsafe { f(instance, p_name) })
     }
 
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn vkGetDeviceProcAddr(
+    unsafe extern "C" fn get_device_proc_addr(
         device: VkDevice,
         p_name: *const c_char,
     ) -> PFN_vkVoidFunction {
@@ -714,7 +715,7 @@ mod layer {
         }
         let name = unsafe { CStr::from_ptr(p_name) }.to_bytes();
         let intercepted: Option<*const ()> = match name {
-            b"vkGetDeviceProcAddr" => Some(vkGetDeviceProcAddr as *const ()),
+            b"vkGetDeviceProcAddr" => Some(get_device_proc_addr as *const ()),
             b"vkDestroyDevice" => Some(hooked_destroy_device as *const ()),
             b"vkGetDeviceQueue" => Some(hooked_get_device_queue as *const ()),
             b"vkGetDeviceQueue2" => Some(hooked_get_device_queue2 as *const ()),
@@ -734,6 +735,19 @@ mod layer {
         next.and_then(|f| unsafe { f(device, p_name) })
     }
 
+    // The exported names are only for loaders that look them up. Never take their
+    // address in here: a game linked to libvulkan has its own vkGet*ProcAddr
+    // symbols, which win over ours, and the loader would then call itself forever.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn vkGetInstanceProcAddr(instance: VkInstance, p_name: *const c_char) -> PFN_vkVoidFunction {
+        unsafe { get_instance_proc_addr(instance, p_name) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn vkGetDeviceProcAddr(device: VkDevice, p_name: *const c_char) -> PFN_vkVoidFunction {
+        unsafe { get_device_proc_addr(device, p_name) }
+    }
+
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn vkNegotiateLoaderLayerInterfaceVersion(
         p_version_struct: *mut VkNegotiateLayerInterface,
@@ -748,8 +762,8 @@ mod layer {
         if v.loaderLayerInterfaceVersion > CURRENT_LOADER_LAYER_INTERFACE_VERSION {
             v.loaderLayerInterfaceVersion = CURRENT_LOADER_LAYER_INTERFACE_VERSION;
         }
-        v.pfnGetInstanceProcAddr = Some(vkGetInstanceProcAddr);
-        v.pfnGetDeviceProcAddr = Some(vkGetDeviceProcAddr);
+        v.pfnGetInstanceProcAddr = Some(get_instance_proc_addr);
+        v.pfnGetDeviceProcAddr = Some(get_device_proc_addr);
         v.pfnGetPhysicalDeviceProcAddr = ptr::null();
         VK_SUCCESS
     }
@@ -811,7 +825,7 @@ mod tests {
     #[test]
     fn negotiate_interface_v2() {
         let mut info = vk_abi::VkNegotiateLayerInterface {
-            sType: vk_abi::LAYER_NEGOTIATE_INTERFACE_STRUCT,
+            sType: 1, // what the Vulkan loader passes, not our own constant
             pNext: std::ptr::null_mut(),
             loaderLayerInterfaceVersion: 2,
             pfnGetInstanceProcAddr: None,

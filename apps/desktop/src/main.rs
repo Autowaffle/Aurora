@@ -25,8 +25,30 @@ mod tray;
 mod tray_linux;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
+#[cfg(target_os = "linux")]
+mod wayland_icon;
+
+fn water_icon() -> &'static std::sync::Arc<egui::IconData> {
+    use std::sync::{Arc, OnceLock};
+    static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
+    ICON.get_or_init(|| Arc::new(ui::brand::window_icon(256)))
+}
+
+fn water_viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default().with_app_id(local::APP_ID).with_icon(water_icon().clone())
+}
 
 fn main() -> eframe::Result {
+    if std::env::args().nth(1).as_deref() == Some("--install-desktop") {
+        match links::install_desktop_entry() {
+            Ok(path) => println!("Installed {}", path.display()),
+            Err(e) => {
+                eprintln!("Cannot install the Water launcher: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--adwaita-helper") {
         if let Err(error) = themes::adwaita::run_adwaita_helper() {
             eprintln!("Native Adwaita helper: {error}");
@@ -51,22 +73,19 @@ fn main() -> eframe::Result {
     init_logging();
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: water_viewport()
             .with_title(i18n::BRAND)
             // Starts at sign-in size; the app resizes itself after sign-in.
             .with_inner_size([560.0, 400.0])
             // Our own title bar (see chrome.rs) instead of system decorations.
             .with_decorations(false)
-            .with_transparent(true)
-            .with_icon(std::sync::Arc::new(ui::brand::window_icon(256))),
+            .with_transparent(true),
         // The app keeps the main window's geometry itself (app.rs): eframe's
         // copy would reopen the small sign-in window at the main size.
         persist_window: false,
         ..Default::default()
     };
-    // "SteamInRust" names the settings folder (and Wayland app id): kept so
-    // existing settings carry over to Water.
-    eframe::run_native("SteamInRust", options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))))
+    eframe::run_native(local::APP_ID, options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))))
 }
 
 /// glibc's malloc raises its mmap threshold (up to 32 MiB) each time a big

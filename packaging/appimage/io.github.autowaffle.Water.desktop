@@ -7,4 +7,4 @@ Exec=water
 Icon=io.github.autowaffle.Water
 Terminal=false
 Categories=Game;
-StartupWMClass=SteamInRust
+StartupWMClass=water

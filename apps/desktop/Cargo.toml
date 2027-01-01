@@ -35,6 +35,7 @@ global-hotkey.workspace = true
 rfd = "0.18"
 open.workspace = true
 directories.workspace = true
+tempfile = "3"
 sha2 = "0.10"
 reqwest.workspace = true
 tracing.workspace = true
@@ -48,7 +49,8 @@ libc = "0.2"
 ksni = { version = "0.3.7", features = ["blocking"] }
 # Taskbar/dock download progress over D-Bus (com.canonical.Unity.LauncherEntry).
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-# Raising the window on Wayland with the tray's activation token.
+# Access winit's Wayland toplevel for taskbar icons and tray activation.
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
 raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"

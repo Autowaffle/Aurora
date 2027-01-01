@@ -281,7 +281,7 @@ impl Library {
         let name = custom.map(|i| self.custom[i].name.clone()).or_else(|| ctx.state.app_name(app_id).map(String::from)).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
         let installed = ctx.local.games.iter().find(|g| g.app_id == app_id).cloned();
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app_id)).cloned();
-        let builder = egui::ViewportBuilder::default().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
+        let builder = crate::water_viewport().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
         let mut close = false;
         ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("props", app_id)), builder, |ui, _| {
             if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
@@ -623,6 +623,17 @@ impl Library {
     }
 
     fn tab_general(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, owned: Option<&OwnedApp>) {
+        section(ui, t, t!("Launch with"), t!("Auto follows your global setting. Official Steam uses the full Steam client for this game."), |ui| {
+            let mut official = client::app_official_steam(app);
+            ui.horizontal_wrapped(|ui| {
+                if ui.radio_value(&mut official, false, t!("Auto")).changed() {
+                    client::set_app_official_steam(app, false);
+                }
+                if ui.radio_value(&mut official, true, t!("Official Steam")).changed() {
+                    client::set_app_official_steam(app, true);
+                }
+            });
+        });
         let steam_opts = ctx.local.steam_launch_options.get(&app).cloned();
         let mut imported = false;
         let s = self.settings_mut(app);
@@ -726,9 +737,9 @@ impl Library {
     }
 
     fn tab_updates(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
-        let branch = self.games.get(&app).map(|g| g.branch.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "public".into());
         if let Some(g) = installed {
-            let (build, _) = local::manage::installed_build(g);
+            let (build, installed_branch) = local::manage::installed_build(g);
+            let branch = super::branch_to_get(self.games.get(&app).map_or("", |g| &g.branch), Some(&installed_branch), owned);
             let latest = owned.and_then(|o| o.branches.iter().find(|b| b.name == branch)).map(|b| (b.build_id, b.updated));
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());

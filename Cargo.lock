@@ -5622,6 +5622,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "store",
+ "tempfile",
  "themes",
  "tokio",
  "tracing",
@@ -5632,6 +5633,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "winit",
  "x11rb",
  "zbus 5.13.2",
 ]

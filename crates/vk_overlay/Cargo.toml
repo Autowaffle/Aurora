@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Linux Vulkan implicit layer for Water's in-game overlay (works with Proton anti-cheat and native Vulkan games)"
+description = "Linux Vulkan implicit layer for Water's in-game overlay (Proton and native Vulkan games)"
 
 [lib]
 name = "VkLayer_water_overlay"

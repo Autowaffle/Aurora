@@ -45,6 +45,20 @@ enum Win {
 }
 
 impl Win {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Achievements => "achievements",
+            Self::Friends => "friends",
+            Self::Chat => "chat",
+            Self::Notes => "notes",
+            Self::Community => "community",
+            Self::Screenshots => "screenshots",
+            Self::Controller => "controller",
+            Self::Pages => "pages",
+        }
+    }
+
     const ALL: [Win; 9] = [
         Win::Overview,
         Win::Achievements,
@@ -62,6 +76,9 @@ impl Win {
 struct WinState {
     open: bool,
     pinned: bool,
+    pending_bounds: Option<[f32; 4]>,
+    /// Content rect and whether the overlay was interactive on the last pass.
+    last_screen: Option<(Rect, bool)>,
     /// How see-through the window is while pinned over the game.
     opacity: f32,
 }
@@ -157,6 +174,8 @@ pub struct Overlay {
     preview: Option<String>,
     /// The running game draws the overlay itself.
     pub ingame: Option<crate::ingame::Session>,
+    /// Other connections of the running game, which only report the FPS.
+    standby: Vec<crate::ingame::Session>,
     /// Actions from in-game overlay frames, for the main window to apply.
     pending: Vec<Action>,
     /// Live FPS reported by the in-game hook.
@@ -194,7 +213,11 @@ impl Overlay {
         // A game's in-game overlay sent something: run the UI.
         let main = ctx.clone();
         client::ingame::set_waker(move || crate::ingame::wake(&main, std::time::Duration::ZERO));
-        let closed = WinState { open: false, pinned: false, opacity: 0.85 };
+        Self::with_hotkey(manager, hotkey, pressed)
+    }
+
+    fn with_hotkey(manager: Option<GlobalHotKeyManager>, hotkey: HotKey, pressed: Arc<AtomicBool>) -> Self {
+        let closed = WinState { open: false, pinned: false, pending_bounds: None, last_screen: None, opacity: 0.85 };
         let mut wins = [closed; 9];
         // Like Steam: the game overview and friends open by default.
         wins[Win::Overview as usize].open = true;
@@ -242,6 +265,7 @@ impl Overlay {
             achievement_window_visible: false,
             preview: std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
             ingame: None,
+            standby: Vec::new(),
             pending: Vec::new(),
             fps: None,
             screenshots: Vec::new(),
@@ -381,6 +405,7 @@ impl Overlay {
         }
         self.ingame = None;
         controllers_in_overlay(false);
+        self.standby.clear();
         self.open = false;
         self.suspended = false;
         self.fps = None;
@@ -497,6 +522,32 @@ impl Overlay {
             }
             _ => false,
         }
+    }
+
+    /// Commit on close even if the next eframe save is far away.
+    /// The game's Shift+Tab can also clear `open` directly, bypassing `close`.
+    pub fn commit_window_bounds(&mut self, prefs: &mut crate::app::Prefs) -> bool {
+        if self.open {
+            return false;
+        }
+        for state in &mut self.wins {
+            if state.last_screen.is_some_and(|(_, active)| active) {
+                state.last_screen = None;
+            }
+        }
+        self.flush_window_bounds(prefs)
+    }
+
+    /// Also used by eframe autosave and shutdown while the overlay is open.
+    pub fn flush_window_bounds(&mut self, prefs: &mut crate::app::Prefs) -> bool {
+        let mut changed = false;
+        for win in Win::ALL {
+            if let Some(bounds) = self.win_mut(win).pending_bounds.take() {
+                prefs.overlay_windows.insert(win.key().into(), bounds);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn win(&self, w: Win) -> WinState {
@@ -765,6 +816,45 @@ pub fn guide_toggle(app: &mut SteamApp, ctx: &egui::Context) {
     repaint_fallback(ctx);
 }
 
+/// Let `next` draw the overlay and take its keys; returns the one that did so far.
+fn make_current(current: &mut Option<crate::ingame::Session>, next: crate::ingame::Session, ctx: &egui::Context) -> Option<crate::ingame::Session> {
+    // Shift+Tab to toggle overlay, F12 to take a screenshot.
+    next.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0, 0x7B);
+    let mut old = current.replace(next);
+    if let Some(old) = &mut old {
+        old.stand_by(ctx);
+    }
+    old
+}
+
+/// Read what the connections standing by sent: the frame rate, if any did.
+fn poll_standby(current: &mut Option<crate::ingame::Session>, standby: &mut Vec<crate::ingame::Session>) -> Option<u32> {
+    let mut fps = None;
+    standby.retain_mut(|s| {
+        let res = s.poll();
+        fps = res.fps.or(fps);
+        // Its key was pressed before it heard that it stands by.
+        s.set_open(false);
+        res.alive
+    });
+    if let (Some(_), Some(s)) = (fps, current) {
+        s.wake_now();
+    }
+    fps
+}
+
+/// Under Proton both our steamclient DLL and the Vulkan layer connect. The DLL
+/// draws: it also tells the game that the overlay is open (many pause then).
+/// The layer then only counts frames.
+fn prefer_dll(current: &mut Option<crate::ingame::Session>, standby: &mut Vec<crate::ingame::Session>, ctx: &egui::Context) {
+    if current.as_ref().is_some_and(|s| s.is_vulkan_layer())
+        && let Some(i) = standby.iter().position(|s| !s.is_vulkan_layer())
+    {
+        let dll = standby.remove(i);
+        standby.extend(make_current(current, dll, ctx));
+    }
+}
+
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     for command in client::take_layout_commands() {
@@ -817,14 +907,22 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             let fonts = themes.manager.resolved.as_ref().and_then(|theme| theme.custom_fonts.as_ref());
             crate::ingame::Session::new(conn, ctx, &app._rt, &app.prefs.theme, fonts)
         };
-        // Shift+Tab to toggle overlay, F12 to take a screenshot.
-        session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0, 0x7B);
-        app.overlay.ingame = Some(session);
+        let app_id = session.conn.app_id;
+        app.overlay.standby.retain(|s| s.conn.app_id == app_id);
+        if let Some(old) = make_current(&mut app.overlay.ingame, session, ctx).filter(|s| s.conn.app_id == app_id) {
+            app.overlay.standby.push(old);
+        }
         // Let go of Shift+Tab now: the game handles it.
         app.overlay.checked = None;
         // A game can request a Steam page before its renderer connects.
         app.overlay.game_window = 0;
         app.overlay.suspended = false;
+    }
+    if let Some(fps) = poll_standby(&mut app.overlay.ingame, &mut app.overlay.standby) {
+        app.overlay.fps = Some(fps);
+    }
+    if !app.overlay.open {
+        prefer_dll(&mut app.overlay.ingame, &mut app.overlay.standby, ctx);
     }
     let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
     let Some(s) = app.overlay.ingame.as_mut() else { return };
@@ -833,6 +931,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         tracing::info!("in-game overlay connection closed");
         app.overlay.ingame = None;
         controllers_in_overlay(false);
+        if let Some(next) = app.overlay.standby.pop() {
+            make_current(&mut app.overlay.ingame, next, ctx);
+        }
         app.overlay.open = false;
         app.overlay.fps = None;
         app.overlay.checked = None;
@@ -962,7 +1063,7 @@ fn keep_ticking(app: &mut SteamApp, ctx: &egui::Context) {
         return;
     }
     let app = AppPtr(app);
-    let builder = egui::ViewportBuilder::default()
+    let builder = crate::water_viewport()
         .with_title(format!("{} overlay timer", i18n::BRAND))
         .with_decorations(false)
         .with_transparent(true)
@@ -1113,7 +1214,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // and clamp undecorated floating windows, so request fullscreen directly so
     // the fallback overlay fills the screen without needing manual maximize.
     let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
-    let mut builder = egui::ViewportBuilder::default()
+    let mut builder = crate::water_viewport()
         .with_title(format!("{} Overlay", i18n::BRAND))
         .with_decorations(false)
         .with_transparent(true)
@@ -1575,6 +1676,84 @@ fn window_frame(t: &Theme, opacity: f32) -> egui::Frame {
         .inner_margin(Margin::same(14))
 }
 
+const WINDOW_MIN: Vec2 = vec2(260.0, 160.0);
+
+fn valid_rect(rect: Rect) -> bool {
+    rect.is_positive() && rect.is_finite() && rect.size().is_finite()
+}
+
+fn overlay_window_rect([x, y, w, h]: [f32; 4], screen: Rect) -> Option<Rect> {
+    if !valid_rect(screen) || ![x, y, w, h].into_iter().all(f32::is_finite) || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let size = vec2(w, h).max(WINDOW_MIN).min(screen.size());
+    let pos = pos2(x, y).min(screen.max - size).max(screen.min);
+    Some(Rect::from_min_size(pos, size))
+}
+
+fn window_bounds(rect: Rect) -> [f32; 4] {
+    [rect.left(), rect.top(), rect.width(), rect.height()]
+}
+
+fn bounds_differ(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.into_iter().zip(b).any(|(x, y)| (x - y).abs() > 0.5)
+}
+
+impl WinState {
+    fn record_bounds(&mut self, saved: Option<[f32; 4]>, target: Rect, actual: Rect, edited: bool) {
+        if !valid_rect(actual) {
+            return;
+        }
+        let bounds = window_bounds(actual);
+        if let Some(original) = self.pending_bounds.or(saved) {
+            let clamped = bounds_differ(original, window_bounds(target));
+            if clamped && (!edited || !bounds_differ(window_bounds(target), bounds)) {
+                return;
+            }
+            if !bounds_differ(original, bounds) {
+                return;
+            }
+        }
+        self.pending_bounds = saved.is_none_or(|old| bounds_differ(old, bounds)).then_some(bounds);
+    }
+}
+
+// egui 0.37 uses separate drag widgets for the window's edges and corners.
+// The requested size is applied on the following pass, possibly after release.
+fn resizing_window(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    let edge = egui::Id::unique(layer).with("edge_drag");
+    [ctx.dragged_id(), ctx.drag_stopped_id()].into_iter().flatten().any(|drag| {
+        ["left", "right", "top", "bottom", "left_top", "right_top", "left_bottom", "right_bottom"]
+            .iter().any(|side| edge.with(*side) == drag)
+    })
+}
+
+fn position_window<'a>(ctx: &egui::Context, window: egui::Window<'a>, layer: egui::LayerId, rect: Rect, screen: Rect, active: bool, restore: bool) -> egui::Window<'a> {
+    if restore {
+        let last_became_visible_at = egui::AreaState::load(ctx, layer.id)
+            .and_then(|a| a.last_became_visible_at);
+        ctx.memory_mut(|m| m.areas_mut().set_state(layer, egui::AreaState {
+            pivot_pos: Some(rect.min),
+            size: Some(rect.size()),
+            interactable: active,
+            last_became_visible_at,
+            ..Default::default()
+        }));
+    }
+    // Resize remembers its own desired size independently of AreaState.
+    // Clamp it to the restored size for just the first pass.
+    let mut window = window
+        .id(layer.id)
+        .title_bar(false)
+        .default_rect(rect)
+        .constrain_to(screen)
+        .min_size(WINDOW_MIN.min(screen.size()));
+    if restore {
+        window = window.fixed_size(rect.size().min(screen.size()));
+    }
+    window.resizable(true)
+}
+
 /// One overlay window, Steam style: a title row with pin and close. While the
 /// overlay is closed only pinned windows show, see-through and click-through.
 fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title: &str, pos: Pos2, size: Vec2, body: impl FnOnce(&mut SteamApp, &mut Ui)) {
@@ -1585,14 +1764,20 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     }
     let opacity = if active { 1.0 } else { s.opacity };
     let (mut close, mut pin, mut level) = (false, false, s.opacity);
-    egui::Window::new(title)
-        .id(window_id(win))
-        .title_bar(false)
-        .frame(window_frame(t, opacity))
-        .default_pos(pos)
-        .default_size(size)
-        .min_size(vec2(260.0, 160.0))
-        .resizable(true)
+    let screen = ctx.content_rect();
+    if !valid_rect(screen) {
+        return;
+    }
+    let saved = app.prefs.overlay_windows.get(win.key()).copied()
+        .filter(|&bounds| overlay_window_rect(bounds, screen).is_some());
+    let rect = s.pending_bounds.or(saved).and_then(|bounds| overlay_window_rect(bounds, screen))
+        .unwrap_or_else(|| Rect::from_min_size(pos, size));
+    let id = window_id(win);
+    let layer = egui::LayerId::new(egui::Order::Middle, id);
+    let previous = ctx.memory(|m| m.area_rect(id));
+    let restore = s.last_screen != Some((screen, active)) || previous.is_none();
+    let window = egui::Window::new(title).frame(window_frame(t, opacity));
+    let response = position_window(ctx, window, layer, rect, screen, active, restore)
         .movable(active)
         .interactable(active)
         .collapsible(false)
@@ -1620,6 +1805,14 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
             body(app, ui);
         });
     let s = app.overlay.win_mut(win);
+    // Pinned windows lose their title row while the overlay is closed.
+    if active && !ctx.will_discard() && let Some(response) = response {
+        let actual = response.response.rect;
+        let edited = !restore && previous.is_some_and(|old| old != actual)
+            && (response.response.dragged() || resizing_window(ctx, layer));
+        s.record_bounds(saved, rect, actual, edited);
+    }
+    s.last_screen = Some((screen, active));
     s.opacity = level;
     if pin {
         s.pinned = !s.pinned;
@@ -2272,6 +2465,184 @@ fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                     );
                 });
         });
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::{make_current, poll_standby, prefer_dll};
+    use crate::ingame::Session;
+    use client::ingame::wire::{FromGame, ToGame, read_message, write_message};
+    use std::net::TcpStream;
+
+    fn next(game: &mut TcpStream) -> ToGame {
+        ToGame::decode(&read_message(game).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dll_draws_while_the_vulkan_layer_counts_frames() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(client::ingame::accept_tcp(listener, |_| Some(620)));
+        let main = egui::Context::default();
+        let connect = |pid| {
+            let mut game = TcpStream::connect(addr).unwrap();
+            game.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            write_message(&mut game, &FromGame::Hello { token: "t".into(), pid, width: 640, height: 480 }.encode()).unwrap();
+            let conn = loop {
+                if let Some(c) = client::ingame::take_new().pop() {
+                    break c;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            (game, Session::new(conn, &main, &rt, &ui::Theme::default(), None))
+        };
+        let (mut current, mut standby) = (None, Vec::new());
+        let (mut dll, session) = connect(1);
+        assert!(make_current(&mut current, session, &main).is_none());
+        let (mut layer, session) = connect(2);
+        standby.extend(make_current(&mut current, session, &main));
+
+        // The layer connected last and draws, until its frame rate tells what it is.
+        prefer_dll(&mut current, &mut standby, &main);
+        assert_eq!(current.as_ref().unwrap().conn.pid, 2);
+        write_message(&mut layer, &FromGame::Fps(60).encode()).unwrap();
+        while current.as_mut().unwrap().poll().fps.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        prefer_dll(&mut current, &mut standby, &main);
+        assert_eq!((current.as_ref().unwrap().conn.pid, standby.len()), (1, 1));
+
+        // Both stay connected, and the frame rate still arrives.
+        write_message(&mut layer, &FromGame::Fps(75).encode()).unwrap();
+        let fps = loop {
+            if let Some(n) = poll_standby(&mut current, &mut standby) {
+                break n;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!((fps, standby.len()), (75, 1));
+
+        // Hotkeys: on, off (standing by), on again for the DLL; on, off for the layer.
+        let keys = |game: &mut TcpStream| loop {
+            if let ToGame::Config { overlay_vk, .. } = next(game) {
+                break overlay_vk;
+            }
+        };
+        assert_eq!([keys(&mut dll), keys(&mut dll), keys(&mut dll)], [0x09, 0xFF, 0x09]);
+        assert_eq!([keys(&mut layer), keys(&mut layer)], [0x09, 0xFF]);
+    }
+}
+
+#[cfg(test)]
+mod overlay_window_tests {
+    use super::*;
+
+    fn test_overlay() -> Overlay {
+        Overlay::with_hotkey(None, HotKey::new(Some(Modifiers::SHIFT), Code::Tab), Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn commit_waits_for_close_and_drains_once() {
+        let mut overlay = test_overlay();
+        let mut prefs = crate::app::Prefs::default();
+        let bounds = [80.0, 40.0, 330.0, 600.0];
+        overlay.open = true;
+        overlay.win_mut(Win::Friends).pending_bounds = Some(bounds);
+        assert!(!overlay.commit_window_bounds(&mut prefs));
+        assert!(prefs.overlay_windows.is_empty());
+        overlay.open = false;
+        assert!(overlay.commit_window_bounds(&mut prefs));
+        assert_eq!(prefs.overlay_windows[Win::Friends.key()], bounds);
+        assert!(!overlay.commit_window_bounds(&mut prefs));
+    }
+
+    #[test]
+    fn flush_saves_all_windows_while_open() {
+        let mut overlay = test_overlay();
+        let mut prefs = crate::app::Prefs::default();
+        overlay.open = true;
+        for win in Win::ALL {
+            overlay.win_mut(win).pending_bounds = Some([win as u8 as f32, 40.0, 330.0, 600.0]);
+        }
+        assert!(overlay.flush_window_bounds(&mut prefs));
+        assert_eq!(prefs.overlay_windows.len(), Win::ALL.len());
+        assert!(!overlay.flush_window_bounds(&mut prefs));
+        assert!(overlay.open);
+    }
+
+    #[test]
+    fn temporary_clamp_preserves_saved_and_pending_bounds_until_edited() {
+        let mut state = test_overlay().win(Win::Friends);
+        let saved = [1900.0, 500.0, 600.0, 900.0];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let target = overlay_window_rect(saved, screen).unwrap();
+        state.record_bounds(Some(saved), target, target, false);
+        assert_eq!(state.pending_bounds, None);
+        let pending = [1800.0, 450.0, 600.0, 900.0];
+        state.pending_bounds = Some(pending);
+        let moved = target.translate(vec2(-10.0, 0.0));
+        state.record_bounds(Some(saved), target, moved, false);
+        state.record_bounds(Some(saved), target, target.translate(vec2(-0.5, 0.0)), true);
+        assert_eq!(state.pending_bounds, Some(pending));
+        state.record_bounds(Some(saved), target, moved, true);
+        assert_eq!(state.pending_bounds, Some(window_bounds(moved)));
+    }
+
+    #[test]
+    fn ignores_half_point_jitter_and_clears_pending_on_return() {
+        let mut state = test_overlay().win(Win::Overview);
+        let rect = Rect::from_min_size(pos2(40.0, 50.0), vec2(460.0, 600.0));
+        let saved = Some(window_bounds(rect));
+        state.record_bounds(saved, rect, rect.translate(vec2(0.5, -0.5)), false);
+        assert_eq!(state.pending_bounds, None);
+        let resized = Rect::from_min_size(rect.min, rect.size() + vec2(0.6, 0.0));
+        state.record_bounds(saved, rect, resized, false);
+        assert_eq!(state.pending_bounds, Some(window_bounds(resized)));
+        state.record_bounds(saved, resized, rect, true);
+        assert_eq!(state.pending_bounds, None);
+    }
+
+    #[test]
+    fn restoration_overrides_egui_area_and_resize_memory() {
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("restore-test"));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let old = Rect::from_min_size(pos2(30.0, 30.0), vec2(480.0, 400.0));
+        let target = Rect::from_min_size(pos2(680.0, 0.0), vec2(600.0, 720.0));
+        for (rect, restore) in [(old, true), (target, true), (target, false)] {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let window = egui::Window::new("test");
+                let response = position_window(ui.ctx(), window, layer, rect, screen, true, restore)
+                    .show(ui.ctx(), |ui| ui.set_min_size(ui.available_size())).unwrap();
+                assert_eq!(response.response.rect, rect);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn fits_smaller_screen_after_resolution_change() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let rect = overlay_window_rect([1900.0, 500.0, 600.0, 900.0], screen).unwrap();
+        assert_eq!(rect, Rect::from_min_size(pos2(680.0, 0.0), vec2(600.0, 720.0)));
+        let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 100.0));
+        assert_eq!(overlay_window_rect([-50.0, -70.0, 300.0, 200.0], tiny), Some(tiny));
+    }
+
+    #[test]
+    fn rejects_invalid_bounds_and_empty_screens() {
+        let bounds = [12.0, 40.0, 330.0, 600.0];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for (index, value) in [(0, f32::NAN), (1, f32::INFINITY), (2, -1.0), (3, 0.0)] {
+            let mut invalid = bounds;
+            invalid[index] = value;
+            assert_eq!(overlay_window_rect(invalid, screen), None);
+        }
+        for invalid in [Rect::ZERO, Rect::NOTHING, Rect::EVERYTHING] {
+            assert_eq!(overlay_window_rect(bounds, invalid), None);
+        }
+    }
 }
 
 fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {

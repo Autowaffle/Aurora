@@ -122,6 +122,13 @@
 
 # --- Library ---
 "Library home" = "Главная библиотеки"
+"1 game · {size}" = "1 игра · {size}"
+"Now" = "Сейчас"
+"More links" = "Другие ссылки"
+"1 day ago" = "1 день назад"
+"1 month ago" = "1 месяц назад"
+"1 year ago" = "1 год назад"
+"{n} s ago" = "{n} с назад"
 "Search games" = "Поиск игр"
 "All" = "Все"
 "Installed" = "Установлены"
@@ -164,6 +171,10 @@
 "Store page" = "Страница в магазине"
 "Friends playing now" = "Друзья, которые сейчас играют"
 "None of your friends are playing this right now." = "Сейчас никто из друзей в это не играет."
+"Launch with" = "Способ запуска"
+"Official Steam" = "Официальный Steam"
+"Auto follows your global setting. Official Steam uses the full Steam client for this game." = "В режиме «Авто» действует глобальная настройка. «Официальный Steam» запускает эту игру через полный клиент Steam."
+"Water closes Steam when the game exits only if Water started it." = "После выхода из игры Water закроет Steam, только если сам его запустил."
 "Launch options" = "Параметры запуска"
 "Default" = "По умолчанию"
 "Launch options appear once your owned games are loaded from Steam." = "Параметры появятся, когда загрузится список ваших игр."
@@ -1367,6 +1378,7 @@
 "This game runs through the official Steam client, which isn't installed. Install Steam from store.steampowered.com, sign in, then press Play again." = "Эта игра запускается через официальный клиент Steam, а он не установлен. Установите Steam с store.steampowered.com, войдите и снова нажмите «Играть»."
 "Steam didn't start. Open Steam yourself, then press Play again." = "Steam не запустился. Откройте Steam сами и снова нажмите «Играть»."
 "Steam is running but not signed in. Sign in to the Steam window, then press Play again." = "Steam запущен, но вход не выполнен. Войдите в окне Steam и снова нажмите «Играть»."
+"Steam is running but not signed in. Sign in to the Steam window, and the game starts." = "Steam запущен, но вход не выполнен. Войдите в окне Steam, и игра запустится."
 "Steam didn't start the game. Check the Steam window for a message." = "Steam не запустил игру. Проверьте сообщение в окне Steam."
 "{name} doesn't have this game, or keeps game details private." = "У {name} нет этой игры, или сведения об играх скрыты."
 
@@ -2032,6 +2044,7 @@
 "{name} moved to {path}" = "{name} перемещена в {path}"
 "{name} backed up to {path}" = "Резервная копия {name} сохранена в {path}"
 "{name} restored to {path}" = "{name} восстановлена в {path}"
+"Links that point outside the game were left out ({n}): {links}" = "Пропущены ссылки, которые ведут за пределы игры ({n}): {links}"
 "Moving… {pct}%" = "Перемещение… {pct}%"
 "Backing up… {pct}%" = "Копирование… {pct}%"
 "Water Steam Input and non-Xbox controller bridging are disabled for this game." = "Steam Input в Water и трансляция контроллеров кроме Xbox отключены для этой игры."
@@ -2938,3 +2951,8 @@
 "Width" = "Ширина"
 "Height" = "Высота"
 "Center the cursor when this comes on" = "Центрировать курсор при включении"
+
+# Search suggestions
+"Recent searches" = "Недавние запросы"
+"Loading suggestions…" = "Загрузка подсказок…"
+"Search for a game…" = "Поиск игры…"

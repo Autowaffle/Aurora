@@ -162,6 +162,7 @@ struct Saved {
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
     ai_flagged: Vec<AppId>,
     ai_flagged_at: u64,
+    recent_searches: Vec<String>,
 }
 
 /// The AI Check curators' list, refreshed once a day while the filter is on.
@@ -180,6 +181,11 @@ const AI_FLAGGED_MAX_AGE: u64 = 24 * 3600;
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// Give the cover a landscape aspect ratio even with Friends docked.
+fn carousel_height(width: f32) -> f32 {
+    (width * 0.34).clamp(246.0, 400.0)
 }
 
 impl Store {
@@ -400,6 +406,7 @@ impl Store {
             // Browse results carry prices too: load them again in the new currency.
             self.query = None;
             self.tv_search = None;
+            self.suggest.clear_cache();
             self.tags = None;
             self.ratings.lock().unwrap().clear();
             self.ai_notes.lock().unwrap().clear();
@@ -515,7 +522,7 @@ impl Store {
     fn open(&mut self, view: View) {
         self.trailer = None;
         self.micro = Default::default();
-        self.suggest.open = false;
+        self.suggest.set_open(false);
         if let View::App(_) | View::Discovery(_) = view {
             self.shot = 0;
             self.shot_centered = None;
@@ -533,6 +540,7 @@ impl Store {
     }
 
     pub(super) fn start_search(&mut self, q: String) {
+        self.suggest.remember_search(&q);
         let api = self.api.clone();
         let qq = q.clone();
         let slot = self.fetch(async move { api.search(&qq).await.map(Arc::from) });
@@ -972,6 +980,7 @@ impl Extension for Store {
             price_log: self.price_log.clone(),
             ai_flagged: f.ids.iter().copied().collect(),
             ai_flagged_at: f.fetched_at,
+            recent_searches: self.suggest.recent_searches.clone(),
         })
         .ok()
     }
@@ -984,6 +993,8 @@ impl Extension for Store {
             let mut f = self.ai_flagged.lock().unwrap();
             f.ids = saved.ai_flagged.into_iter().collect();
             f.fetched_at = saved.ai_flagged_at;
+            drop(f);
+            self.suggest.set_recent_searches(saved.recent_searches);
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;
@@ -1227,7 +1238,7 @@ impl Store {
         }
         if spotlight.is_empty() && !self.ratings_pending.is_empty() {
             let w_ = ui.available_width();
-            let (r, _) = ui.allocate_exact_size(vec2(w_, 400.0), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(vec2(w_, carousel_height(w_)), Sense::hover());
             w::skeleton(ui, t, r, t.corner());
             ui.add_space(32.0);
         }
@@ -1307,8 +1318,10 @@ impl Store {
         let n = items.len();
         self.hero %= n;
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 400.0), Sense::click());
-        if !resp.hovered() && n > 1 {
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, carousel_height(width)), Sense::click());
+        if resp.contains_pointer() {
+            self.hero_changed = now;
+        } else if n > 1 {
             let elapsed = now - self.hero_changed;
             if elapsed >= 8.0 {
                 self.hero = (self.hero + 1) % n;
@@ -1323,11 +1336,8 @@ impl Store {
         p.rect_filled(rect, t.corner(), t.surface);
         let img = Rect::from_min_size(rect.min, vec2(rect.width() * 0.64, rect.height()));
         let r_img = CornerRadius { nw: t.radius, sw: t.radius, ne: 0, se: 0 };
-        w::image_or_skeleton(ui, t, img, item.large.as_deref().unwrap_or(&item.header), r_img);
         let owned = self.owned.contains(&item.app_id);
-        if owned {
-            in_library_badge(ui, t, img);
-        }
+        let mut preview = None;
 
         // Right panel: title, screenshots, price.
         let side = Rect::from_min_max(pos2(img.right(), rect.top()), rect.max).shrink2(vec2(22.0, 22.0));
@@ -1353,6 +1363,10 @@ impl Store {
                     for s in row {
                         let (r, _) = ui.allocate_exact_size(vec2(tw, tw * 0.5625), Sense::hover());
                         w::image_or_skeleton(ui, t, r, &s.thumb, t.corner_small());
+                        if ui.rect_contains_pointer(r) {
+                            preview = Some((s.full.clone(), s.thumb.clone()));
+                            ui.painter().rect_stroke(r, t.corner_small(), egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+                        }
                     }
                 });
             }
@@ -1373,6 +1387,17 @@ impl Store {
             let (r, _) = c.allocate_exact_size(vec2(tw, (tw * 0.56).min(upper.height() - 40.0).max(0.0)), Sense::hover());
             w::skeleton(&c, t, r, t.corner_small());
         }
+        // Show the cached thumbnail immediately while the larger shot loads.
+        let cover = item.large.as_deref().unwrap_or(&item.header);
+        let showing_preview = preview.is_some_and(|(full, thumb)| {
+            w::paint_cover(ui, img, &full, r_img) || w::paint_cover(ui, img, &thumb, r_img)
+        });
+        if !showing_preview {
+            w::image_or_skeleton(ui, t, img, cover, r_img);
+        }
+        if owned {
+            in_library_badge(ui, t, img);
+        }
         // Price on the right first; the label gets what's left and shortens itself.
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bottom).layout(Layout::right_to_left(Align::Center)));
         if owned {
@@ -1389,7 +1414,7 @@ impl Store {
         // Arrows and dots.
         for (dir, x) in [(-1i32, rect.left() - 18.0), (1, rect.right() + 18.0)] {
             let r = Rect::from_center_size(pos2(x, rect.center().y), vec2(32.0, 60.0));
-            let a = ui.interact(r, egui::Id::unique(("hero-arrow", dir)), Sense::click());
+            let a = ui.interact(r, egui::Id::unique(("hero-arrow", dir)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let col = if a.hovered() { t.text } else { t.text_faint };
             ui.painter().text(r.center(), Align2::CENTER_CENTER, if dir < 0 { icons::BACK } else { icons::CARET_RIGHT }, w::font(26.0), col);
             if a.clicked() {
@@ -1401,7 +1426,7 @@ impl Store {
         for i in 0..n {
             let c = pos2(rect.center().x - dots_w / 2.0 + i as f32 * 18.0 + 9.0, rect.bottom() + 16.0);
             let r = Rect::from_center_size(c, vec2(14.0, 14.0));
-            let d = ui.interact(r, egui::Id::unique(("hero-dot", i)), Sense::click());
+            let d = ui.interact(r, egui::Id::unique(("hero-dot", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&items[i].name);
             let on = i == self.hero;
             ui.painter().rect_filled(Rect::from_center_size(c, vec2(if on { 18.0 } else { 8.0 }, 4.0)), CornerRadius::same(2), if on { t.accent } else { t.border });
             if d.clicked() {

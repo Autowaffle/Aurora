@@ -1191,6 +1191,26 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let note_rect = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
     y = note_rect.bottom() + 24.0 * s;
 
+    heading(ui, f, &mut y, t!("Launch with"));
+    let official = client::app_official_steam(id);
+    for (choice, label) in [(false, t!("Auto")), (true, t!("Official Steam"))] {
+        let row = Id::unique(("bp-launch-with", id, choice));
+        let selected = official == choice;
+        if selected {
+            bp.preferred = Some(row);
+        }
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width.min(950.0 * s), 52.0 * s));
+        let icon = if selected { icons::CHECK } else { icons::GEAR };
+        let status = if selected { t!("Selected") } else { "" };
+        if compact_row(bp, ui, f, row, rect, icon, label, status).activated && !selected {
+            client::set_app_official_steam(id, choice);
+        }
+        y += 60.0 * s;
+    }
+    if official {
+        return y - top + 24.0 * s;
+    }
+
     // Cache native_build / default_proton / proton_builds per page visit (no per-frame disk I/O).
     let (native, default, builds) = match &bp.compat_cache {
         Some((cached_id, native, default, builds)) if *cached_id == id => {
@@ -1231,9 +1251,6 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
         let row = Id::unique(("bp-compatibility-choice", id, choice));
         let selected = is_selected(choice);
-        if choice.is_none() || selected {
-            bp.preferred = Some(row);
-        }
         let rect = Rect::from_min_size(pos2(left, y), vec2(width.min(950.0 * s), 52.0 * s));
         let icon = if selected { icons::CHECK } else { icons::GEAR };
         let status = if selected { t!("Selected") } else { "" };
