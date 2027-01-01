@@ -962,7 +962,7 @@ fn keep_ticking(app: &mut SteamApp, ctx: &egui::Context) {
         return;
     }
     let app = AppPtr(app);
-    let builder = egui::ViewportBuilder::default()
+    let builder = crate::water_viewport()
         .with_title(format!("{} overlay timer", i18n::BRAND))
         .with_decorations(false)
         .with_transparent(true)
@@ -1113,7 +1113,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // and clamp undecorated floating windows, so request fullscreen directly so
     // the fallback overlay fills the screen without needing manual maximize.
     let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
-    let mut builder = egui::ViewportBuilder::default()
+    let mut builder = crate::water_viewport()
         .with_title(format!("{} Overlay", i18n::BRAND))
         .with_decorations(false)
         .with_transparent(true)

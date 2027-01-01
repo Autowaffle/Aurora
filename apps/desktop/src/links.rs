@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::mpsc;
 
-const PORT: u16 = 47_630;
+// Aurora listens on 47630. Never send Water's launch requests to it.
+const PORT: u16 = 47_631;
 
 /// Validate an external web URL, allowing only `https://` and `http://` URLs
 /// with a non-empty host and no Windows backslash/UNC authority tricks.
@@ -482,12 +483,45 @@ pub fn listen(ctx: egui::Context) -> mpsc::Receiver<LinkRequest> {
     rx
 }
 
-/// Pin a shortcut to Water even when Steam owns the system URL handler.
-fn shortcut_text(exe: &Path, app_id: u32, name: &str) -> Result<String, String> {
+fn desktop_exec(exe: &Path) -> Result<String, String> {
     let exe = exe.to_str().filter(|s| !s.chars().any(char::is_control)).ok_or("Invalid executable path")?;
     // Desktop entries unescape the string first, then parse Exec quoting.
-    let quoted = exe.replace('\\', r"\\\\").replace('"', r#"\\""#)
-        .replace('$', r"\\$").replace('`', r"\\`").replace('%', "%%");
+    Ok(exe.replace('\\', r"\\\\").replace('"', r#"\\""#)
+        .replace('$', r"\\$").replace('`', r"\\`").replace('%', "%%"))
+}
+
+/// Portable archives have no system desktop entry for Wayland to look up.
+pub fn install_desktop_entry() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let data = directories::BaseDirs::new().ok_or("No user data folder")?;
+    install_launcher(&exe, data.data_dir())
+}
+
+fn install_launcher(exe: &Path, data: &Path) -> Result<PathBuf, String> {
+    let quoted = desktop_exec(exe)?;
+    let icon = exe.with_file_name("icon-256.png");
+    if !icon.is_file() {
+        return Err("Keep icon-256.png next to the Water executable".into());
+    }
+    let icon = icon.to_str().ok_or("Invalid icon path")?.replace('\\', r"\\");
+    let dir = data.join("applications");
+    let id = local::APP_ID;
+    let path = dir.join(format!("{id}.desktop"));
+    let marker = "X-Water-Portable=true";
+    if path.exists() && !std::fs::read_to_string(&path).map_err(|e| e.to_string())?.lines().any(|line| line == marker) {
+        return Err(format!("{} already exists", path.display()));
+    }
+    let entry = format!("[Desktop Entry]\nType=Application\nName=Water\n{marker}\nExec=\"{quoted}\"\nIcon={icon}\nStartupWMClass={id}\nTerminal=false\nCategories=Game;\n");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+    temp.write_all(entry.as_bytes()).map_err(|e| e.to_string())?;
+    temp.persist(&path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Pin a shortcut to Water even when Steam owns the system URL handler.
+fn shortcut_text(exe: &Path, app_id: u32, name: &str) -> Result<String, String> {
+    let quoted = desktop_exec(exe)?;
     let label = name.replace(char::is_control, " ").replace('\\', r"\\");
     Ok(format!("[Desktop Entry]\nType=Application\nName={label}\nX-Water-Game={app_id}\nIcon=water\nExec=\"{quoted}\" steam://rungameid/{app_id}\nTerminal=false\n"))
 }
@@ -519,6 +553,25 @@ pub fn remove_desktop_shortcuts(app_id: u32) -> usize {
 }
 
 #[cfg(test)]
+#[test]
+fn portable_launcher_identifies_water_and_preserves_other_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("100% Water");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("icon-256.png"), b"icon").unwrap();
+    let exe = dir.join("water");
+    let entry = install_launcher(&exe, tmp.path()).unwrap();
+    assert_eq!(entry, tmp.path().join("applications/water.desktop"));
+    let text = std::fs::read_to_string(&entry).unwrap();
+    assert!(text.contains("StartupWMClass=water\n"));
+    assert!(text.contains("100%% Water/water\"\n"));
+    assert!(text.contains(&format!("Icon={}/icon-256.png\n", dir.display())));
+    assert!(install_launcher(&exe, tmp.path()).is_ok());
+    std::fs::write(&entry, "Custom launcher").unwrap();
+    assert!(install_launcher(&exe, tmp.path()).is_err());
+    assert_eq!(std::fs::read_to_string(entry).unwrap(), "Custom launcher");
+}
+
 #[test]
 fn desktop_shortcut_escapes_fields() {
     let entry = shortcut_text(Path::new("/opt/100% Water/water"), 570, "Test\nExec=extra").unwrap();

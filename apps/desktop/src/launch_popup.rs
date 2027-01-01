@@ -42,7 +42,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     }
     let t = app.prefs.theme.clone();
     let (app_id, name) = (p.app_id, p.name.clone());
-    let builder = egui::ViewportBuilder::default()
+    let builder = crate::water_viewport()
         .with_title(t!("Launching {name}", name = name))
         .with_inner_size([440.0, 170.0])
         .with_resizable(false)

@@ -216,10 +216,9 @@ jobs:
           ln -s /opt/water/water $root/usr/bin/water
           if [ -f $src/icon-256.png ]; then install -m644 $src/icon-256.png $root/usr/share/icons/hicolor/256x256/apps/water.png; fi
           install -m644 $src/LICENSE $root/usr/share/doc/$package/copyright
-          # StartupWMClass: the window's app id, which still names the settings folder.
           printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Water' 'GenericName=Steam client' \
             'Comment=Unofficial Steam client written in Rust' 'Exec=water' 'Icon=water' 'Terminal=false' \
-            'Categories=Game;' 'StartupWMClass=SteamInRust' > $root/usr/share/applications/water.desktop
+            'Categories=Game;' 'StartupWMClass=water' > $root/usr/share/applications/water.desktop
           {
             echo "Package: $package"
             echo "Version: $deb_version"

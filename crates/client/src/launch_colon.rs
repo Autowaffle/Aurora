@@ -58,7 +58,7 @@ pub(super) fn redirect(cmd: Command, install_dir: &Path) -> Command {
 
 /// A stable, colon-free mount point for `folder` in Water's data folder.
 fn alias_for(folder: &Path) -> Option<PathBuf> {
-    let base = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")?.data_dir().join("mnt");
+    let base = local::water_dirs()?.data_dir().join("mnt");
     let hash = folder.as_os_str().as_bytes().iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193));
     let alias = base.join(format!("{hash:08x}"));
     if alias.as_os_str().as_bytes().contains(&b':') {

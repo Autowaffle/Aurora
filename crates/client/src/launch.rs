@@ -615,7 +615,7 @@ pub fn non_steam_compat_data(exe: &str, steam_app_id: Option<u32>) -> Option<Pat
     {
         let exe = PathBuf::from(exe.trim().trim_matches('"'));
         let root = local::find_steam_root()?;
-        let data_dir = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")?.data_dir().to_path_buf();
+        let data_dir = local::water_dirs()?.data_dir().to_path_buf();
         let (_, path) = linux::resolve_non_steam_compat(&exe, &root, &data_dir, steam_app_id);
         path.is_dir().then_some(path)
     }
@@ -1559,7 +1559,7 @@ fn vk_layer_manifest_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
         return PathBuf::from(home).join(".local").join("share").join("vulkan").join("implicit_layer.d");
     }
-    directories::ProjectDirs::from("", "", "water")
+    local::water_dirs()
         .map(|p| p.cache_dir().join("vk_layer"))
         .unwrap_or_else(|| std::env::temp_dir().join("water-vk-layer"))
 }
@@ -1603,7 +1603,7 @@ fn write_vk_layer_manifest(lib_path: &Path) -> Option<PathBuf> {
     if let Some(dir) = write_vk_layer_manifest_in(&primary, lib_path) {
         return Some(dir);
     }
-    let fallback = directories::ProjectDirs::from("", "", "water")
+    let fallback = local::water_dirs()
         .map(|p| p.cache_dir().join("vk_layer"))
         .unwrap_or_else(|| std::env::temp_dir().join("water-vk-layer"));
     write_vk_layer_manifest_in(&fallback, lib_path)
@@ -2081,7 +2081,7 @@ mod linux {
         use std::os::unix::process::CommandExt;
         let mut cmd = if is_windows_program(exe) {
             let root = local::find_steam_root().ok_or("Windows games need a Steam install for Proton")?;
-            let water_data = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().to_path_buf();
+            let water_data = local::water_dirs().ok_or("no data folder")?.data_dir().to_path_buf();
             let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| local::shortcuts::app_id_for_exe(&root, None, exe));
             let (id, data) = resolve_non_steam_compat(exe, &root, &water_data, resolved_id);
             let tool = non_steam_tool(&root, id, proton)
@@ -2150,7 +2150,7 @@ mod linux {
     /// launch, and the game's steam_api loads them from there. A later
     /// launch through Steam itself copies Valve's back.
     pub fn client_shim(root: &Path) -> Result<PathBuf, String> {
-        let dir = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().join("proton-steam");
+        let dir = local::water_dirs().ok_or("no data folder")?.data_dir().join("proton-steam");
         let compat = dir.join("legacycompat");
         std::fs::create_dir_all(&compat).map_err(|e| format!("{}: {e}", compat.display()))?;
         link_entries(root, &dir, &["legacycompat"])?;

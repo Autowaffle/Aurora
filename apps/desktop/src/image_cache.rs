@@ -82,7 +82,7 @@ pub struct ImageCache {
 
 /// Where pictures are kept: `<cache dir>/images`.
 pub fn dir() -> PathBuf {
-    directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.cache_dir().join("images")).unwrap_or_else(|| PathBuf::from("cache/images"))
+    local::water_dirs().map(|d| d.cache_dir().join("images")).unwrap_or_else(|| PathBuf::from("cache/images"))
 }
 
 /// Total size of the saved pictures.

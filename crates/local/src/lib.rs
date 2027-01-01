@@ -108,21 +108,23 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     Ok(LocalState { steam_root: root, libraries, games, accounts, steam_launch_options })
 }
 
-fn dirs() -> Option<directories::ProjectDirs> {
-    // The names the app's other settings folders use.
-    directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+/// Keep the native desktop entry, eframe storage and Water's XDG folders in sync.
+pub const APP_ID: &str = "water";
+
+pub fn water_dirs() -> Option<directories::ProjectDirs> {
+    directories::ProjectDirs::from("io.github", "autowaffle", APP_ID)
 }
 
 /// Where games and Steam's caches go when no Steam is installed (a folder
 /// shaped like a Steam install), created on first use.
 pub fn own_root() -> Option<PathBuf> {
-    let root = dirs()?.data_local_dir().join("Steam");
+    let root = water_dirs()?.data_local_dir().join("Steam");
     fs::create_dir_all(root.join("steamapps")).ok()?;
     Some(root)
 }
 
 fn libraries_file() -> Option<PathBuf> {
-    Some(dirs()?.config_dir().join("libraries.txt"))
+    Some(water_dirs()?.config_dir().join("libraries.txt"))
 }
 
 /// Library folders added in Water (one per line), on top of the ones

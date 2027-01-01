@@ -23,7 +23,7 @@ The plugins folder is normally:
 
 | System | Folder |
 |---|---|
-| Linux | `~/.config/steaminrust/plugins` |
+| Linux | `~/.config/water/plugins` |
 
 Two example plugins are already there, turned off:
 [Friend Alerts](../crates/plugins/examples/friend-alerts/main.rhai) and

@@ -46,7 +46,7 @@ Exec=water
 Icon=water
 Terminal=false
 Categories=Game;
-StartupWMClass=SteamInRust
+StartupWMClass=water
 DESKTOP
 
 %files

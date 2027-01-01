@@ -5622,6 +5622,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "store",
+ "tempfile",
  "themes",
  "tokio",
  "tracing",

@@ -28,10 +28,10 @@ Water discovers installed themes inside your platform config directory:
 
 | Platform | Themes Directory (`<config_dir>/themes/<id>/`) | Saved Theme Option Data |
 | --- | --- | --- |
-| **Linux** | `~/.config/steaminrust/themes/<id>/` | `~/.config/steaminrust/theme-data/<id>.json` |
-| **macOS** | `~/Library/Application Support/dev.SteamInRust.SteamInRust/themes/<id>/` | `~/Library/Application Support/dev.SteamInRust.SteamInRust/theme-data/<id>.json` |
+| **Linux** | `~/.config/water/themes/<id>/` | `~/.config/water/theme-data/<id>.json` |
+| **macOS** | `~/Library/Application Support/io.github.autowaffle.water/themes/<id>/` | `~/Library/Application Support/io.github.autowaffle.water/theme-data/<id>.json` |
 
-Water retains the existing SteamInRust settings directory. On Linux, `XDG_CONFIG_HOME` overrides `~/.config` when set.
+Water keeps its settings separate from Aurora. On Linux, `XDG_CONFIG_HOME` overrides `~/.config` when set.
 
 A theme package contains:
 

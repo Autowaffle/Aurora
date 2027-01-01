@@ -8,6 +8,13 @@ Browse your library, manage downloads, launch games, and chat with friends.
 My main goal here is to test out features that I can push to Aurora.
 Mostly starting with Steam Input parity.
 
+## Portable Linux build
+
+Extract the archive where you want to keep Water. Run `./water --install-desktop`
+in that folder to add Water to your app menu and give it its own taskbar icon.
+Run it again if you move the folder. Water keeps its own settings and sign-in
+so you can run it alongside Aurora.
+
 ## Try it without signing in
 
 Install [Rust](https://rustup.rs/) and the [Linux build dependencies](.github/workflows/build.yml).

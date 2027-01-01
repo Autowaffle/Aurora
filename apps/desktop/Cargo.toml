@@ -35,6 +35,7 @@ global-hotkey.workspace = true
 rfd = "0.18"
 open.workspace = true
 directories.workspace = true
+tempfile = "3"
 sha2 = "0.10"
 reqwest.workspace = true
 tracing.workspace = true
