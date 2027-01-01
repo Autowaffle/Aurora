@@ -60,7 +60,7 @@ jobs:
     uses: ./.github/workflows/proton.yml
 
   linux:
-    needs: proton
+    needs: [version, proton]
     # The oldest supported runner: binaries need the glibc they're built on.
     runs-on: ubuntu-22.04
     steps:
@@ -103,7 +103,11 @@ jobs:
       - name: Test
         run: cargo test --release --locked -p i18n -p ui -p vdf -p model -p store -p vk_overlay -p html_shim -p html_helper
 
+      # Only a normal release from main updates itself; test builds (every
+      # other branch) are installed by hand.
       - name: Build
+        env:
+          WATER_AUTO_UPDATE: ${{ needs.version.outputs.prerelease == 'false' && '1' || '0' }}
         run: cargo build --release --locked
 
       # Ubuntu 22.04 has glibc 2.35, so the binaries also start on older

@@ -23,7 +23,7 @@ use egui::Color32;
 
 pub use bundled::{
     BUNDLED_THEMES, BundledFile, BundledSyncReport, BundledTheme, is_bundled_theme,
-    missing_bundled_themes, restore_missing_bundled_themes, sync_bundled_themes,
+    is_older_version, missing_bundled_themes, restore_missing_bundled_themes, sync_bundled_themes,
 };
 pub use color::{ColorRef, ColorToken, ThemeColor, color_to_hex, parse_hex_color};
 pub use install::{install_folder, install_zip, uninstall_theme};

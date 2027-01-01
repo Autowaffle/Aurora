@@ -2847,3 +2847,9 @@
 "Recent searches" = "最近搜索"
 "Loading suggestions…" = "正在加载建议…"
 "Search for a game…" = "搜索游戏…"
+
+# Updates
+"Water update installed" = "Water 更新已安装"
+"Quit and reopen Water to use version {version}." = "退出并重新打开 Water 即可使用 {version} 版本。"
+"Water update available" = "Water 有可用更新"
+"Download version {version} from the releases page." = "请从发布页面下载 {version} 版本。"

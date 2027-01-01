@@ -2956,3 +2956,9 @@
 "Recent searches" = "Недавние запросы"
 "Loading suggestions…" = "Загрузка подсказок…"
 "Search for a game…" = "Поиск игры…"
+
+# Updates
+"Water update installed" = "Обновление Water установлено"
+"Quit and reopen Water to use version {version}." = "Закройте и снова откройте Water, чтобы использовать версию {version}."
+"Water update available" = "Доступно обновление Water"
+"Download version {version} from the releases page." = "Скачайте версию {version} со страницы релизов."
