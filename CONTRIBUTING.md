@@ -4,25 +4,28 @@ Thanks for helping! A few things keep the project easy to work on.
 
 ## Pull requests
 
-- **Title = changelog line.** Start it with a type, then say what changes for
-  the user:
-  - `feat: show player counts on game pages` (new feature, next minor version)
+- Start your PR title with a type and describe the change.
+  - `feat: show player counts on game pages`
   - `fix: friends list no longer jumps when someone comes online`
   - `perf:`, `ui:`, `i18n:` (translations), `docs:`, `chore:`, `ci:`, `refactor:`, `test:`
   - Add `!` for breaking changes: `feat!: …`
-- PRs are **squash-merged**, so the title is what ends up in the history.
-- When the PR is ready, open [Actions → Build](https://github.com/Autowaffle/Water/actions/workflows/build.yml),
-  click **Run workflow**, and select the PR's branch. Run it again after
-  pushing any new commits. Both `proton / build` and `linux` must pass on
-  the latest commit before merging.
+- For an optional test build, open [Actions → Build](https://github.com/Autowaffle/Water/actions/workflows/build.yml),
+  click **Run workflow**, and select the PR's branch.
 - The workflow cross-compiles the [Proton libraries](docs/steam-compatibility.md#building-the-proton-libraries),
   builds and tests Water, and uploads a Linux tarball to the run's page.
 
 ## Releases (maintainers)
 
-Merging PRs doesn't publish anything by itself. A bot keeps an open
-"chore(main): release X.Y.Z" PR with the version bump and changelog.
-Merge it to build and publish Linux packages.
+Releases are manual. Prepare the workspace version in `Cargo.toml`, refresh
+`Cargo.lock` with `cargo check`, and add a matching `## [X.Y.Z]` section to
+`CHANGELOG.md`. Merge those changes into `main`.
+
+Open [Actions → Release](https://github.com/Autowaffle/Water/actions/workflows/release.yml),
+select `main`, and click **Run workflow** with **Test build** unchecked.
+If the version tag already exists, the workflow skips the build and publication.
+
+Checking **Test build** or selecting another branch publishes a public
+prerelease tagged `vX.Y.Z-test.N`. Use **Build** for a tarball without a release.
 
 ## Code
 
