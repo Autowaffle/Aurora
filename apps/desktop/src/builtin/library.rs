@@ -2948,6 +2948,7 @@ impl Library {
                             if let Some(mode) = mode {
                                 let (mode, why) = match mode {
                                     client::LaunchMode::Water => (t!("Water"), t!("Achievements, cloud saves and friends work through Water.").to_string()),
+                                    client::LaunchMode::OfficialSteam { .. } if client::app_official_steam(id) => (t!("Official Steam"), t!("Water closes Steam when the game exits only if Water started it.").to_string()),
                                     client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
                                     client::LaunchMode::HeadlessHost { .. } => (t!("Your Steam (no window)"), t!("Starts a limited, windowless instance of your own installed Steam in the background, with no store or friends. It signs in and closes when the game does.").to_string()),
                                     client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(&reason)),

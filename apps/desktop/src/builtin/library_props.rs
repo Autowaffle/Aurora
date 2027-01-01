@@ -623,6 +623,17 @@ impl Library {
     }
 
     fn tab_general(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, owned: Option<&OwnedApp>) {
+        section(ui, t, t!("Launch with"), t!("Auto follows your global setting. Official Steam uses the full Steam client for this game."), |ui| {
+            let mut official = client::app_official_steam(app);
+            ui.horizontal_wrapped(|ui| {
+                if ui.radio_value(&mut official, false, t!("Auto")).changed() {
+                    client::set_app_official_steam(app, false);
+                }
+                if ui.radio_value(&mut official, true, t!("Official Steam")).changed() {
+                    client::set_app_official_steam(app, true);
+                }
+            });
+        });
         let steam_opts = ctx.local.steam_launch_options.get(&app).cloned();
         let mut imported = false;
         let s = self.settings_mut(app);

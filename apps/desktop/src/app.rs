@@ -93,6 +93,8 @@ pub struct Prefs {
     /// Linux: a Proton forced for single games (their Manage menu).
     #[serde(default)]
     pub proton_per_app: std::collections::BTreeMap<model::AppId, String>,
+    /// Games set to Official Steam. Other games use Auto.
+    pub official_steam_apps: BTreeSet<model::AppId>,
     /// Games whose first-launch anti-cheat warning was accepted.
     pub anti_cheat_acknowledged: BTreeSet<model::AppId>,
     /// Linux: compile a game's shaders before it starts (Settings > Downloads).
@@ -183,6 +185,7 @@ impl Default for Prefs {
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
+            official_steam_apps: BTreeSet::new(),
             anti_cheat_acknowledged: BTreeSet::new(),
             precompile_shaders: true,
             gameplay_downloads: false,
@@ -420,6 +423,7 @@ impl SteamApp {
         }));
         client::set_proton_override(prefs.proton_override.clone());
         client::set_app_protons(prefs.proton_per_app.clone());
+        client::set_official_steam_apps(prefs.official_steam_apps.clone());
         client::set_anti_cheat_acknowledged(prefs.anti_cheat_acknowledged.clone());
         client::set_gameplay_downloads(prefs.gameplay_downloads);
         client::set_controller_settings(prefs.controller.clone());
@@ -898,6 +902,7 @@ impl SteamApp {
         }
         self.prefs.proton_override = client::proton_override();
         self.prefs.proton_per_app = client::app_protons();
+        self.prefs.official_steam_apps = client::official_steam_apps();
         self.prefs.gameplay_downloads = client::gameplay_downloads();
         self.prefs.controller = client::controller_settings();
         self.prefs.controller_bindings = client::app_bindings();
@@ -2019,6 +2024,15 @@ mod tests {
         let restored: Prefs = eframe::get_value(&storage, "prefs").expect("the preferences parse");
         assert_eq!(restored.controller_bindings, prefs.controller_bindings);
         assert_eq!(restored.scroll_speed, 2.5);
+    }
+
+    #[test]
+    fn official_steam_defaults_to_auto_and_round_trips() {
+        let mut prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.official_steam_apps.is_empty());
+        prefs.official_steam_apps.insert(123);
+        let restored: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.official_steam_apps, prefs.official_steam_apps);
     }
 
     #[test]

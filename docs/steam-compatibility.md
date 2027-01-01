@@ -8,6 +8,12 @@ The game page shows how a Steam game will start. Water prefers the
 windowless host when online and with Steam's engine and the host helper
 available. On Linux, the official-client setting overrides that default.
 
+To choose a route for one game, open **Properties → General → Launch with**
+or **Compatibility → Launch with** in Big Picture. **Auto** follows the
+global setting and the game's usual launch rules. **Official Steam** sends
+that game's app ID to the full Steam client. Water starts Steam quietly if
+needed and closes it after the game exits only if Water started it.
+
 | Route | Steam features from |
 |---|---|
 | Windowless Steam host | The engine in your own Steam installation |
