@@ -53,6 +53,12 @@ impl Tray {
         self.wayland
     }
 
+    pub fn update_window_icon(&mut self, frame: &eframe::Frame) {
+        if let Some(activator) = &mut self.activator {
+            activator.update_icon(frame);
+        }
+    }
+
     pub fn activate_window(&self, frame: &mut eframe::Frame, token: Option<String>) {
         if self.wayland && let Some(token) = token {
             if frame.is_window_attached() {

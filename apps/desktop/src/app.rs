@@ -1354,6 +1354,7 @@ impl eframe::App for SteamApp {
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.tray.update_window_icon(frame);
         let mut actions = Vec::new();
         self.drain_events(ctx, &mut actions);
         self.handle_tray(ctx, frame, &mut actions);

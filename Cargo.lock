@@ -5633,6 +5633,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "winit",
  "x11rb",
  "zbus 5.13.2",
 ]
