@@ -1,5 +1,7 @@
 # Water
 
+Water is a fork of [Aurora](https://github.com/mollie2999/Aurora), based on [SteamInRust](https://github.com/madonchik123/SteamInRust).
+
 Water is an unofficial Steam client for Linux, built with Rust and egui.
 Browse your library, manage downloads, launch games, and chat with friends.
 
@@ -29,5 +31,4 @@ Water can run Windows games through Proton. The Linux tarball includes both game
 
 [Themes](docs/THEMING.md) · [Plugins](docs/plugins.md) · [Русский](README.ru.md)
 
-Water is a fork of [Aurora](https://github.com/mollie2999/Aurora), based on [SteamInRust](https://github.com/madonchik123/SteamInRust).
 [MIT licensed](LICENSE). Unaffiliated with Valve.
