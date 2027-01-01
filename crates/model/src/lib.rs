@@ -392,9 +392,7 @@ pub struct LaunchOption {
 
 impl LaunchOption {
     pub fn runs_on_this_os(&self) -> bool {
-        let os = if cfg!(windows) {
-            "windows"
-        } else if cfg!(target_os = "macos") {
+        let os = if cfg!(target_os = "macos") {
             "macos"
         } else {
             "linux"

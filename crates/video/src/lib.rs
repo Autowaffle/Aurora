@@ -2,10 +2,9 @@
 //!
 //! - Streams HLS (fMP4 segments, what Steam serves for trailers) or plain MP4
 //!   (Steam's microtrailers) over HTTP, a few segments ahead.
-//! - Decodes H.264 and AAC with Windows Media Foundation (built into Windows),
-//!   or on Linux with the system's `ffmpeg` program (`ffdec`).
-//! - Plays audio through WASAPI, or PulseAudio/PipeWire on Linux (`pulse`);
-//!   its clock drives A/V sync (a wall clock when there's no audio).
+//! - Decodes H.264 and AAC with ffmpeg.
+//! - Plays audio through PulseAudio/PipeWire.
+//!   Its clock drives A/V sync (a wall clock when there's no audio).
 //! - Hands frames to egui as a texture; [`widget`] draws a Steam-like player.
 //!
 //! Threads: a tokio task downloads, one thread decodes video into a short
@@ -20,14 +19,8 @@ pub mod widget;
 mod yuv;
 
 mod engine;
-#[cfg(not(windows))]
 mod ffdec;
-#[cfg(windows)]
-mod mf;
-#[cfg(not(windows))]
 mod pulse;
-#[cfg(windows)]
-mod wasapi;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,11 +29,6 @@ use std::time::{Duration, Instant};
 
 /// Whether video decoding is available on this platform.
 pub fn supported() -> bool {
-    #[cfg(windows)]
-    {
-        true
-    }
-    #[cfg(not(windows))]
     {
         ffdec::available()
     }
@@ -324,10 +312,7 @@ impl Player {
         };
         let sh = Arc::new(Shared { m: Mutex::new(st), cv: Condvar::new(), stop: AtomicBool::new(false), epoch: AtomicU64::new(0), ctx: ctx.clone() });
         rt.spawn(download(sh.clone(), source));
-        #[cfg(not(windows))]
         let decoder = ffdec::available();
-        #[cfg(windows)]
-        let decoder = true;
         if !decoder {
             sh.fail(i18n::t!("Trailers need FFmpeg. Install the ffmpeg package, then restart Water."));
         } else {

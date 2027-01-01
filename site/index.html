@@ -3,20 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Water Steam Client — Fast Native Rust Steam Client for Linux &amp; Windows</title>
-<meta name="description" content="Water Steam Client is a lightweight, open-source Steam desktop client written in Rust (egui) for Linux and Windows. Replace Chromium and steamwebhelper with 1 native process, Proton, Steam DRM, and a Vulkan in-game overlay.">
+<title>Water Steam Client — Fast Native Rust Steam Client for Linux</title>
+<meta name="description" content="Water Steam Client is a lightweight, open-source Steam desktop client written in Rust (egui) for Linux. Replace Chromium and steamwebhelper with 1 native process, Proton, Steam DRM, and a Vulkan in-game overlay.">
 <meta name="theme-color" content="#161D25">
 <link rel="canonical" href="https://autowaffle.github.io/Water/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Water Steam Client">
 <meta property="og:title" content="Water Steam Client — Your Steam library, none of the bloat">
-<meta property="og:description" content="Lightweight native Steam client written in Rust for Linux and Windows. One process, no Chromium or steamwebhelper.">
+<meta property="og:description" content="Lightweight native Steam client written in Rust for Linux. One process, no Chromium or steamwebhelper.">
 <meta property="og:image" content="https://autowaffle.github.io/Water/assets/img/icon-256.png">
 <meta property="og:image:alt" content="Water app icon">
 <meta property="og:url" content="https://autowaffle.github.io/Water/">
 <meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="Water Steam Client — Fast Native Rust Steam Client for Linux &amp; Windows">
-<meta name="twitter:description" content="Replace Chromium and steamwebhelper with one native Rust process on Linux and Windows.">
+<meta name="twitter:title" content="Water Steam Client — Fast Native Rust Steam Client for Linux">
+<meta name="twitter:description" content="Replace Chromium and steamwebhelper with one native Rust process on Linux.">
 <meta name="twitter:image" content="https://autowaffle.github.io/Water/assets/img/icon-256.png">
 <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="assets/fonts/Geist.woff2" as="font" type="font/woff2" crossorigin>
@@ -35,8 +35,8 @@
       "name": "Water Steam Client",
       "alternateName": ["Water", "Water Rust Steam Client"],
       "applicationCategory": "GameApplication",
-      "operatingSystem": "Linux, Windows 10, Windows 11",
-      "description": "Lightweight, open-source native Steam desktop client written in Rust (egui) for Linux and Windows with no Chromium or steamwebhelper.",
+      "operatingSystem": "Linux",
+      "description": "Lightweight, open-source native Steam desktop client written in Rust (egui) for Linux with no Chromium or steamwebhelper.",
       "url": "https://autowaffle.github.io/Water/",
       "downloadUrl": "https://github.com/Autowaffle/Water/releases",
       "codeRepository": "https://github.com/Autowaffle/Water",
@@ -378,12 +378,12 @@ footer { background: var(--chrome); border-top: 1px solid var(--border); }
   <section aria-labelledby="hero-h">
     <div class="hero">
       <div class="hero-copy">
-        <p class="eyebrow">Water Steam Client · Native Rust · Linux &amp; Windows</p>
+        <p class="eyebrow">Water Steam Client · Native Rust · Linux</p>
         <h1 id="hero-h">Water Steam Client. <span>None of the bloat.</span></h1>
         <p class="lede">Lightweight open-source Steam client in Rust. Store, library, downloads, friends, Workshop and Market in one native window—no <code>steamwebhelper</code>, no Chromium.</p>
         <div class="play-row">
-          <a class="btn btn-brand btn-lg" href="#download"><i class="i" aria-hidden="true">&#xE20C;</i><span id="dl-main-text">Get Water</span></a>
-          <p class="meta"><span id="dl-version">Releases</span>Linux &amp; Windows</p>
+          <a class="btn btn-brand btn-lg" href="#download"><i class="i" aria-hidden="true">&#xE20C;</i><span id="dl-main-text">Get Water for Linux</span></a>
+          <p class="meta"><span id="dl-version">Releases</span>Linux</p>
         </div>
       </div>
       <div class="hero-art">
@@ -393,7 +393,6 @@ footer { background: var(--chrome); border-top: 1px solid var(--border); }
     <div class="chips" aria-label="Supported platforms">
       <span class="chip"><i class="i" aria-hidden="true">&#xE560;</i><b>1</b> process, no Chromium</span>
       <span class="chip"><i class="i" aria-hidden="true">&#xEB02;</i>Wayland &amp; X11</span>
-      <span class="chip"><i class="i" aria-hidden="true">&#xE692;</i>Windows 10 &amp; 11</span>
     </div>
   </section>
 
@@ -524,7 +523,7 @@ footer { background: var(--chrome); border-top: 1px solid var(--border); }
     <div class="sec-head"><h2 id="status-h">What works</h2></div>
     <div class="status">
       <div class="card works">
-        <h3>Works <span>14</span></h3>
+        <h3>Works <span>13</span></h3>
         <ul>
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Sign-in</b> with password, Steam Guard or QR code</span></li>
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Store</b> with search, Discovery Queue, Points Shop and trailers</span></li>
@@ -534,12 +533,11 @@ footer { background: var(--chrome); border-top: 1px solid var(--border); }
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Community pages</b> and <b>Workshop</b></span></li>
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Inventory, Market</b> and <b>trading</b></span></li>
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Steam Cloud</b> saves and <b>Steam Input</b> controller settings</span></li>
-          <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Shift+Tab in-game overlay</b> (Vulkan on Linux, D3D11/12 on Windows) with FPS HUD, notes and F12 screenshots</span></li>
-          <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>System tray</b> on Wayland, X11 and Windows</span></li>
+          <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Shift+Tab in-game overlay</b> (Vulkan and Proton) with FPS HUD, notes and F12 screenshots</span></li>
+          <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>System tray</b> on Wayland and X11</span></li>
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Offline mode</b> and <b>Rhai plugins</b></span></li>
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Declarative custom themes</b>: NEVKO, Native Adwaita, Steam Desktop Replica, Midnight, OLED, Daylight</span></li>
           <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>English, Russian, French and Spanish</b></span></li>
-          <li><i class="i" aria-hidden="true">&#xE182;</i><span><b>Self-updater</b> on Windows</span></li>
         </ul>
       </div>
       <div class="card missing">
@@ -579,27 +577,17 @@ footer { background: var(--chrome); border-top: 1px solid var(--border); }
         <p>Unpack anywhere and run it.</p>
         <span class="go">Releases <i class="i" aria-hidden="true">&#xE06C;</i></span>
       </a>
-      <a href="https://github.com/Autowaffle/Water/releases">
-        <i class="i os" aria-hidden="true">&#xE692;</i><h3>Windows installer</h3><span class="ext">Setup .exe · 10 &amp; 11</span>
-        <p>Installs and keeps itself up to date.</p>
-        <span class="go">Releases <i class="i" aria-hidden="true">&#xE06C;</i></span>
-      </a>
-      <a href="https://github.com/Autowaffle/Water/releases">
-        <i class="i os" aria-hidden="true">&#xE2A0;</i><h3>Windows portable</h3><span class="ext">.zip</span>
-        <p>No installer. Unzip and run.</p>
-        <span class="go">Releases <i class="i" aria-hidden="true">&#xE06C;</i></span>
-      </a>
     </div>
     <div class="source">
       <div>
         <h3>Build from source</h3>
-        <p>Needs <a class="link" href="https://rustup.rs">Rust</a>. The Windows <code>steamclient</code> DLLs that Proton games load are built by CI; copy them next to the binary from a release. <code>--demo</code> opens the client with sample data, without signing in.</p>
+        <p>Needs <a class="link" href="https://rustup.rs">Rust</a>. For source builds, see <a class="link" href="https://github.com/Autowaffle/Water/blob/main/docs/steam-compatibility.md#building-the-proton-libraries">Proton setup</a>. <code>--demo</code> opens the client with sample data, without signing in.</p>
       </div>
       <div class="term">
         <button class="pill copy" id="copy-build" type="button"><i class="i" aria-hidden="true">&#xE1CA;</i><span>Copy</span></button>
 <pre id="build-cmd"><span class="p">$ </span>git clone https://github.com/Autowaffle/Water.git
 <span class="p">$ </span>cd Water
-<span class="p">$ </span>cargo build --release -p water -p steamhost
+<span class="p">$ </span>cargo build --release --locked
 <span class="p">$ </span>target/release/water          <span class="c"># sign in with your account</span>
 <span class="p">$ </span>target/release/water --demo   <span class="c"># sample data, no sign-in</span></pre>
       </div>
@@ -665,10 +653,6 @@ footer { background: var(--chrome); border-top: 1px solid var(--border); }
     links.forEach(a => { const s = document.querySelector(a.hash); if (s) io.observe(s); });
   }
 
-  // Name the visitor's platform on the hero button.
-  const ua = navigator.userAgent;
-  const os = /Windows/.test(ua) ? 'Windows' : /Linux|X11/.test(ua) && !/Android/.test(ua) ? 'Linux' : '';
-  if (os) document.getElementById('dl-main-text').textContent = 'Get Water for ' + os;
 
   // Copy the build commands, without prompts and comments.
   const btn = document.getElementById('copy-build');

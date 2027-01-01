@@ -1,6 +1,6 @@
 //! Linux audio output through PulseAudio's simple API (PipeWire serves it
 //! too), loaded at run time: no PulseAudio, no sound, the video still plays.
-//! Same interface as `wasapi::Output`. The clock is what was written minus
+//! The clock is what was written minus
 //! what the server still holds (its latency), which drives A/V sync.
 
 use libloading::{Library, Symbol};
@@ -72,8 +72,7 @@ pub struct Output {
     last: f64,
     volume: f32,
     scratch: Vec<f32>,
-    /// Stopped (paused, or not started yet): written samples wait here, like
-    /// in a stopped WASAPI stream. PulseAudio would play them right away.
+    /// Hold samples while stopped so PulseAudio cannot play them early.
     running: bool,
     held: Vec<f32>,
 }

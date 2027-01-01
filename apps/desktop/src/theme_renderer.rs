@@ -300,7 +300,7 @@ fn dispatch_shell_action(app: &mut SteamApp, ui: &Ui, actions: &mut Vec<Action>,
             "big_picture" => actions.push(Action::EnterBigPicture),
             "back" => app.go_back(),
             "forward" => app.go_forward(),
-            "check_updates" => crate::updater::check(ui.ctx().clone(), true),
+            "check_updates" => { crate::links::open_http("https://github.com/Autowaffle/Water/releases"); }
             "logout" => app.client.send(Command::LogOut),
             "exit" => app.request_exit(ui.ctx()),
             "window:close" => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),

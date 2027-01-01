@@ -1,6 +1,6 @@
 # Water
 
-Water is an unofficial Steam client for Linux and Windows written in Rust with egui.
+Water is an unofficial Steam client for Linux written in Rust with egui.
 Run `water --demo` to explore a sample library without signing in.
 
 ## Documentation & pages

@@ -400,17 +400,9 @@ fn detect_session_label() -> String {
         }
         "Linux".into()
     }
-    #[cfg(windows)]
-    {
-        "Windows".into()
-    }
     #[cfg(target_os = "macos")]
     {
         "macOS".into()
-    }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    {
-        std::env::consts::OS.into()
     }
 }
 
@@ -704,27 +696,6 @@ pub fn local_clock_hm() -> (String, u64) {
             return (format!("{h:02}:{m:02}"), (60 - s).max(1));
         }
     }
-    #[cfg(windows)]
-    {
-        let mut st = windows_sys::Win32::Foundation::SYSTEMTIME {
-            wYear: 0,
-            wMonth: 0,
-            wDayOfWeek: 0,
-            wDay: 0,
-            wHour: 0,
-            wMinute: 0,
-            wSecond: 0,
-            wMilliseconds: 0,
-        };
-        unsafe {
-            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
-        }
-        let h = st.wHour.min(23);
-        let m = st.wMinute.min(59);
-        let s = u64::from(st.wSecond.min(59));
-        return (format!("{h:02}:{m:02}"), (60 - s).max(1));
-    }
-    #[cfg(not(windows))]
     {
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

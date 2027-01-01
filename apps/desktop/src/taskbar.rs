@@ -1,11 +1,3 @@
-//! Taskbar/dock download progress (`ITaskbarList3` on Windows,
-//! `com.canonical.Unity.LauncherEntry` over D-Bus on Linux).
-//!
-//! Shows active/paused download progress directly on Water's taskbar/dock
-//! icon and clears it as soon as downloads finish or go idle. Other
-//! platforms compile a zero-cost no-op stub while sharing the pure state
-//! mapping logic so it stays unit-tested everywhere.
-
 use model::{DownloadPhase, DownloadStatus};
 
 const SCALE: u64 = 1000;
@@ -48,94 +40,6 @@ pub fn state_for_downloads<'a>(downloads: impl IntoIterator<Item = &'a DownloadS
         TaskbarState::Normal { completed, total: SCALE }
     } else {
         TaskbarState::Indeterminate
-    }
-}
-
-#[cfg(windows)]
-mod imp {
-    use super::{TaskbarState, state_for_downloads};
-    use model::{AppId, DownloadStatus};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::collections::HashMap;
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
-    use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList};
-    use windows::core::IUnknown;
-
-    pub struct Taskbar {
-        hwnd: HWND,
-        bar: Option<ITaskbarList3>,
-        com_inited: bool,
-        last: TaskbarState,
-    }
-
-    impl Taskbar {
-        pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-            let hwnd = cc
-                .window_handle()
-                .ok()
-                .and_then(|h| match h.as_raw() {
-                    RawWindowHandle::Win32(w) => Some(HWND(w.hwnd.get() as *mut c_void)),
-                    _ => None,
-                });
-            let Some(hwnd) = hwnd else {
-                return Self { hwnd: HWND(std::ptr::null_mut()), bar: None, com_inited: false, last: TaskbarState::None };
-            };
-            // SAFETY: COM initialization and ITaskbarList3 creation on the UI thread.
-            let com_inited = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-            let bar: Option<ITaskbarList3> = unsafe { CoCreateInstance(&TaskbarList, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
-                .and_then(|b: ITaskbarList3| {
-                    unsafe { b.HrInit() }?;
-                    Ok(b)
-                })
-                .map_err(|e| tracing::debug!("Windows taskbar progress unavailable: {e}"))
-                .ok();
-            Self { hwnd, bar, com_inited, last: TaskbarState::None }
-        }
-
-        pub fn update(&mut self, downloads: &HashMap<AppId, DownloadStatus>) {
-            let Some(bar) = &self.bar else { return };
-            let next = state_for_downloads(downloads.values());
-            if next == self.last {
-                return;
-            }
-            self.last = next;
-            // SAFETY: `hwnd` belongs to the main eframe window, which outlives `SteamApp`,
-            // and `bar` was initialized via `HrInit` on this thread.
-            unsafe {
-                match next {
-                    TaskbarState::None => {
-                        let _ = bar.SetProgressState(self.hwnd, TBPF_NOPROGRESS);
-                    }
-                    TaskbarState::Indeterminate => {
-                        let _ = bar.SetProgressState(self.hwnd, TBPF_INDETERMINATE);
-                    }
-                    TaskbarState::Normal { completed, total } => {
-                        let _ = bar.SetProgressState(self.hwnd, TBPF_NORMAL);
-                        let _ = bar.SetProgressValue(self.hwnd, completed, total);
-                    }
-                    TaskbarState::Paused { completed, total } => {
-                        let _ = bar.SetProgressState(self.hwnd, TBPF_PAUSED);
-                        let _ = bar.SetProgressValue(self.hwnd, completed, total);
-                    }
-                }
-            }
-        }
-    }
-
-    impl Drop for Taskbar {
-        fn drop(&mut self) {
-            if let Some(bar) = self.bar.take() {
-                if self.last != TaskbarState::None {
-                    let _ = unsafe { bar.SetProgressState(self.hwnd, TBPF_NOPROGRESS) };
-                }
-                drop(bar);
-            }
-            if self.com_inited {
-                unsafe { CoUninitialize() };
-            }
-        }
     }
 }
 
@@ -300,22 +204,6 @@ mod imp {
                 let _ = tokio::time::timeout(Duration::from_millis(250), emit(&conn, TaskbarState::None)).await;
             }
         });
-    }
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-mod imp {
-    use model::{AppId, DownloadStatus};
-    use std::collections::HashMap;
-
-    pub struct Taskbar;
-
-    impl Taskbar {
-        pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-            Self
-        }
-
-        pub fn update(&mut self, _downloads: &HashMap<AppId, DownloadStatus>) {}
     }
 }
 

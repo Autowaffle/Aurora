@@ -547,13 +547,6 @@ pub(crate) fn open_regular_no_symlinks(base_dir: &Path, path: &Path) -> Result<f
                     if meta.file_type().is_symlink() {
                         return Err(Error::UnsafePath(path.display().to_string()));
                     }
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::fs::MetadataExt;
-                        if (meta.file_attributes() & 0x0400) != 0 {
-                            return Err(Error::UnsafePath(path.display().to_string()));
-                        }
-                    }
                 }
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(Error::UnsafePath(path.display().to_string()));
@@ -569,11 +562,6 @@ pub(crate) fn open_regular_no_symlinks(base_dir: &Path, path: &Path) -> Result<f
         }
         let mut opts = fs::OpenOptions::new();
         opts.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.custom_flags(0x0020_0000);
-        }
         Ok(opts.open(path)?)
     }
 }
@@ -584,13 +572,6 @@ pub(crate) fn read_bounded_bytes(base_dir: &Path, path: &Path, max_bytes: u64) -
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(Error::UnsafePath(path.display().to_string()));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return Err(Error::UnsafePath(path.display().to_string()));
-        }
     }
     if meta.len() > max_bytes {
         return Err(Error::PackageLimit(format!(

@@ -24,7 +24,6 @@ The plugins folder is normally:
 | System | Folder |
 |---|---|
 | Linux | `~/.config/steaminrust/plugins` |
-| Windows | `%APPDATA%\SteamInRust\SteamInRust\config\plugins` |
 
 Two example plugins are already there, turned off:
 [Friend Alerts](../crates/plugins/examples/friend-alerts/main.rhai) and

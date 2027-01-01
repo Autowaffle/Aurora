@@ -238,13 +238,6 @@ pub fn read_avatar_file(path: &std::path::Path) -> Result<(Vec<u8>, String), Str
     if pre.file_type().is_symlink() || !pre.is_file() {
         return Err("Avatar path must be a regular image file".into());
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (pre.file_attributes() & 0x0400) != 0 {
-            return Err("Avatar path must be a regular image file".into());
-        }
-    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -252,23 +245,10 @@ pub fn read_avatar_file(path: &std::path::Path) -> Result<(Vec<u8>, String), Str
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
     let file = opts.open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("Avatar path must be a regular image file".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return Err("Avatar path must be a regular image file".into());
-        }
     }
     if meta.len() > MAX_AVATAR_BYTES as u64 {
         return Err("Avatar file is too large (max 16 MB)".into());

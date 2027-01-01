@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop", "apps/installer", "crates/*", "xtask"]
-# steamclient builds the DLL games load (it must sit next to water.exe).
-default-members = ["apps/desktop", "crates/steamclient"]
+members = ["apps/desktop", "crates/*"]
+# The steamclient DLLs are cross-compiled separately for games running in Proton.
+default-members = ["apps/desktop", "crates/steamhost", "crates/vk_overlay", "crates/html_shim", "crates/html_helper"]
 
 [workspace.package]
 version = "1.0.0-rc8" # x-release-please-version
@@ -45,7 +45,6 @@ qrcode = { version = "0.14", default-features = false }
 global-hotkey = "0.9"
 toml = "1"
 sys-locale = "0.3"
-tray-icon = "0.26"
 
 # UI
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "persistence", "clipboard"] }

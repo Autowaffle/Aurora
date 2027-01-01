@@ -45,15 +45,6 @@ pub fn find_steam_root() -> Option<PathBuf> {
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    #[cfg(windows)]
-    {
-        if let Some(p) = windows_registry_path() {
-            candidates.push(p);
-        }
-        candidates.push(r"C:\Program Files (x86)\Steam".into());
-        candidates.push(r"C:\Program Files\Steam".into());
-    }
-    #[cfg(not(windows))]
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         candidates.push(home.join(".local/share/Steam"));
         candidates.push(home.join(".steam/steam"));
@@ -66,20 +57,6 @@ pub fn find_steam_root() -> Option<PathBuf> {
         .find(|p| p.join("steamapps").is_dir())
 }
 
-#[cfg(windows)]
-fn windows_registry_path() -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("reg")
-        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.contains("SteamPath"))?;
-    let value = line.split("REG_SZ").nth(1)?.trim();
-    Some(PathBuf::from(value.replace('/', "\\")))
-}
 
 fn read_vdf(path: &Path) -> Result<vdf::Obj> {
     let text = fs::read_to_string(path).map_err(|e| Error::Io(path.into(), e))?;
@@ -472,18 +449,10 @@ pub fn is_valid_folder_name(name: &str) -> bool {
     matches!((comps.next(), comps.next()), (Some(Component::Normal(s)), None) if !s.is_empty())
 }
 
-/// True when `meta` describes a symlink or Windows reparse point / junction.
+/// True when `meta` describes a symlink.
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
     }
     false
 }
@@ -491,14 +460,6 @@ pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 /// Remove only the symlink or NTFS junction at `path` without recursing into
 /// its target directory.
 pub fn unlink_symlink_or_junction(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-        if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return fs::remove_dir(path);
-        }
-    }
     let _ = meta;
     fs::remove_file(path)
 }

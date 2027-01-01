@@ -3,15 +3,9 @@
 
 use crate::mp4::{self, Codec, Sample, Track};
 use crate::{Audio, Frame, MAX_FRAMES, Plan, Shared, UNSEEN, yuv};
-// Windows: Media Foundation and WASAPI. Linux: ffmpeg and PulseAudio.
-#[cfg(not(windows))]
-use crate::{ffdec as mf, pulse as wasapi};
-#[cfg(windows)]
-use crate::{mf, wasapi};
-#[cfg(not(windows))]
-type AudioResult<T> = wasapi::Result<T>;
-#[cfg(windows)]
-type AudioResult<T> = windows::core::Result<T>;
+// Decode with ffmpeg and play via PulseAudio.
+use crate::{ffdec, pulse};
+type AudioResult<T> = pulse::Result<T>;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,10 +27,10 @@ fn track_of(data: &[u8], video: bool) -> Option<Track> {
 }
 
 pub fn video_thread(sh: Arc<Shared>) {
-    if let Err(e) = mf::init_thread() {
-        return sh.fail(if cfg!(windows) { format!("Media Foundation: {e}") } else { e.to_string() });
+    if let Err(e) = ffdec::check_available() {
+        return sh.fail(e.to_string());
     }
-    let mut dec: Option<(mf::H264, String)> = None;
+    let mut dec: Option<(ffdec::H264, String)> = None;
     let mut track: Option<(String, Track)> = None;
     let mut epoch = u64::MAX;
     let mut target = 0.0;
@@ -85,7 +79,7 @@ pub fn video_thread(sh: Arc<Shared>) {
             if t.width == 0 || t.height == 0 || t.width > mp4::MAX_DIM || t.height > mp4::MAX_DIM {
                 return sh.fail("invalid video dimensions");
             }
-            match mf::H264::new(t.width, t.height) {
+            match ffdec::H264::new(t.width, t.height) {
                 Ok(d) => dec = Some((d, init_url.clone())),
                 Err(e) => return sh.fail(format!("H.264 decoder: {e}")),
             }
@@ -143,7 +137,7 @@ pub fn video_thread(sh: Arc<Shared>) {
 }
 
 /// Convert a decoded picture and queue it (waiting for room).
-fn emit(sh: &Shared, epoch: u64, target: f64, t: &Track, pic: mf::Picture, px: &mut Vec<egui::Color32>) {
+fn emit(sh: &Shared, epoch: u64, target: f64, t: &Track, pic: ffdec::Picture, px: &mut Vec<egui::Color32>) {
     // Pictures between the key frame and a seek target are only decoded.
     if pic.pts < target - 0.02 {
         return;
@@ -193,8 +187,8 @@ fn audio_off(sh: &Shared, why: &str) {
 }
 
 pub fn audio_thread(sh: Arc<Shared>) {
-    if mf::init_thread().is_err() {
-        return audio_off(&sh, "Media Foundation");
+    if let Err(e) = ffdec::check_available() {
+        return audio_off(&sh, &e);
     }
     // Wait for the playlists.
     let plan = {
@@ -211,14 +205,14 @@ pub fn audio_thread(sh: Arc<Shared>) {
     let Some(init) = sh.wait_data(plan.init_url(), None) else { return };
     let Some(track) = track_of(&init, false) else { return audio_off(&sh, "no AAC track") };
     let Codec::Aac { config, channels, rate } = &track.codec else { return };
-    let mut aac = match mf::Aac::new(config, *rate, *channels) {
+    let mut aac = match ffdec::Aac::new(config, *rate, *channels) {
         Ok(a) => a,
         Err(e) => return audio_off(&sh, &format!("AAC decoder: {e}")),
     };
     let ch_in = aac.channels.max(1) as usize;
     let ch = ch_in.min(2);
     let rate = aac.rate.max(1);
-    let mut out = match wasapi::Output::new(rate, ch as u16) {
+    let mut out = match pulse::Output::new(rate, ch as u16) {
         Ok(o) => o,
         Err(e) => return audio_off(&sh, &format!("audio device: {e}")),
     };
@@ -277,7 +271,6 @@ pub fn audio_thread(sh: Arc<Shared>) {
             let n = if plan.single { 1 } else { plan.segs.len() };
             chunks.clear();
             // ffmpeg decodes on its own time: collect what it has finished.
-            #[cfg(not(windows))]
             aac.ready(&mut chunks);
             if seg_pos >= seg_samples.len() && seg < n {
                 let url = if plan.single { plan.init_url() } else { &plan.segs[seg].url };
@@ -375,7 +368,7 @@ pub fn audio_thread(sh: Arc<Shared>) {
             tracing::info!("video: audio device: {e}");
             running = false;
             first = None;
-            match wasapi::Output::new(rate, ch as u16) {
+            match pulse::Output::new(rate, ch as u16) {
                 Ok(o) => {
                     out = o;
                     vol_set = -1.0;

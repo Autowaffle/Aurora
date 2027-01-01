@@ -8,13 +8,6 @@ fn invalid(message: &str) -> io::Error {
 }
 
 pub(super) fn is_link(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
     meta.file_type().is_symlink()
 }
 
@@ -39,11 +32,6 @@ pub(super) fn read_file(path: &Path) -> io::Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        open.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
     bounded(open.open(path)?)
 }
 
@@ -53,8 +41,6 @@ pub(super) struct Directory {
     pub path: PathBuf,
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
-    #[cfg(windows)]
-    _locks: Vec<File>,
 }
 
 impl Directory {
@@ -69,8 +55,6 @@ impl Directory {
         let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         #[cfg(unix)]
         let mut fd = open(&path, flags, Mode::empty())?;
-        #[cfg(windows)]
-        let mut locks = vec![lock_directory(&path)?];
         for part in parts {
             path.push(part);
             #[cfg(unix)]
@@ -92,16 +76,12 @@ impl Directory {
                         Err(e) => return Err(e),
                     }
                 }
-                #[cfg(windows)]
-                locks.push(lock_directory(&path)?);
             }
         }
         Ok(Self {
             path,
             #[cfg(unix)]
             fd,
-            #[cfg(windows)]
-            _locks: locks,
         })
     }
 
@@ -166,16 +146,4 @@ impl Directory {
             result
         }
     }
-}
-
-#[cfg(windows)]
-fn lock_directory(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let dir = OpenOptions::new().access_mode(0x80).share_mode(3)
-        .custom_flags(0x02000000 | 0x00200000).open(path)?; // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-    let meta = dir.metadata()?;
-    if !meta.is_dir() || is_link(&meta) {
-        return Err(invalid("unsafe controller layout directory"));
-    }
-    Ok(dir)
 }

@@ -730,8 +730,6 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
     if n_runs < total_games {
         let os_icon = if cfg!(target_os = "macos") {
             icons::APPLE
-        } else if cfg!(windows) {
-            icons::WINDOWS
         } else {
             icons::LINUX
         };

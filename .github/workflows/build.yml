@@ -1,5 +1,3 @@
-# Water builds: a Linux binary and the Windows release files
-# (setup + portable zip), attached to each run as artifacts.
 name: Build
 
 on:
@@ -15,13 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Headers for the GUI crates (eframe/winit, GTK for tray-icon and rfd,
+      # Headers for the GUI crates (eframe/winit, GTK for rfd,
       # libxdo for global-hotkey) and OpenSSL for native-tls.
       - name: System packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            ffmpeg cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
             libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libudev-dev
 
       - name: Build bundled libSDL3.so.0 (gamepad/HIDAPI/haptic/sensor)
@@ -45,15 +43,12 @@ jobs:
           ls -lh "$RUNNER_TEMP/libSDL3.so.0"
 
       - name: Rust (stable)
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu,i686-pc-windows-gnu
 
       - uses: Swatinem/rust-cache@v2
 
-      # steamclient is a Windows DLL (it doesn't link on Linux), so only
-      # the app and the steamhost helper (the headless Steam host for
-      # DRM games); tests for the crates that are platform-neutral.
       - name: Build
-        run: cargo build --release --locked -p water -p steamhost -p vk_overlay -p html_shim -p html_helper
+        run: cargo build --release --locked
 
       # Ubuntu 22.04 has glibc 2.35, so the binaries also start on older
       # distros (Ubuntu 22.04, Mint 21, Debian 12). Fail if one needs newer.
@@ -69,14 +64,18 @@ jobs:
           done
 
       - name: Test
-        run: cargo test --release --locked -p i18n -p ui -p vdf -p model -p store -p vk_overlay -p html_shim -p html_helper
+        run: cargo test --locked --workspace --exclude steamclient --lib --bins
+
+      - name: Cross-compile the Proton game libraries
+        run: tools/build-proton-client.sh
 
       - name: Package
         run: |
           name=Water-Linux-x86_64
           mkdir -p dist/$name
-          cp target/release/water target/release/steamhost target/release/libVkLayer_water_overlay.so target/release/libwater_htmlsurface.so target/release/water-html-helper "$RUNNER_TEMP/libSDL3.so.0" README.md LICENSE dist/$name/
+          cp target/release/water target/release/steamhost target/release/libVkLayer_water_overlay.so target/release/libwater_htmlsurface.so target/release/water-html-helper "$RUNNER_TEMP/libSDL3.so.0" README.md LICENSE assets/icon-256.png dist/$name/
           cp "$RUNNER_TEMP/SDL3-LICENSE.txt" dist/$name/
+          cp target/release/steamclient{32,64}.dll dist/$name/
           tar -C dist -czf dist/$name.tar.gz $name
           (cd dist && sha256sum $name.tar.gz > $name.tar.gz.sha256)
 
@@ -86,46 +85,4 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.sha256
-          retention-days: 30
-
-  windows:
-    runs-on: windows-latest
-    # The upstream Windows build: GNU toolchain from MinGW, and
-    # `cargo xtask package` for the setup and the portable zip (with the
-    # 32-bit steamclient for 32-bit games).
-    env:
-      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: MinGW
-        id: msys2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: false
-          # The MSYS2 that ships with the runner (downloading it often fails).
-          release: false
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-i686-gcc mingw-w64-i686-binutils
-
-      - name: Put MinGW on PATH
-        shell: pwsh
-        run: echo "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-
-      - run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-      - name: Package
-        shell: pwsh
-        env:
-          SIR_MINGW32: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin
-        run: cargo xtask package
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Water-Windows
-          path: target/package/dist/*
           retention-days: 30

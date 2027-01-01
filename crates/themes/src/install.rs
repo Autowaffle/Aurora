@@ -326,13 +326,6 @@ fn copy_dir_safe(
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 continue;
             }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if (meta.file_attributes() & 0x0400) != 0 {
-                    continue;
-                }
-            }
             fs::create_dir_all(&target)?;
             copy_dir_safe(&entry.path(), &target, depth + 1, entry_count, file_count, total_bytes)?;
         } else if file_type.is_file() {
@@ -344,13 +337,6 @@ fn copy_dir_safe(
             let fmeta = src_file.metadata()?;
             if !fmeta.is_file() {
                 continue;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if (fmeta.file_attributes() & 0x0400) != 0 {
-                    continue;
-                }
             }
             *file_count += 1;
             if *file_count > MAX_FILE_COUNT {

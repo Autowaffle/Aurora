@@ -811,12 +811,6 @@ fn same_filesystem(a: &Path, b: &Path) -> bool {
             return ma.dev() == mb.dev();
         }
     }
-    #[cfg(windows)]
-    {
-        if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
-            return ca.components().next() == cb.components().next();
-        }
-    }
     let _ = (a, b);
     false
 }
@@ -827,10 +821,6 @@ fn is_cross_device_err(e: &std::io::Error) -> bool {
     }
     #[cfg(unix)]
     if e.raw_os_error() == Some(18) {
-        return true;
-    }
-    #[cfg(windows)]
-    if e.raw_os_error() == Some(17) {
         return true;
     }
     false
@@ -906,7 +896,7 @@ fn validate_game_source(game: &InstalledGame) -> Result<ValidatedSource, String>
     if acf_state == InstallState::Downloading {
         return Err("Wait for the download to finish before modifying this game.".into());
     }
-    let dir_matches = if cfg!(windows) { acf_dir.eq_ignore_ascii_case(&folder_name) } else { acf_dir == folder_name };
+    let dir_matches = acf_dir == folder_name;
     if !dir_matches {
         return Err(format!("manifest installdir {acf_dir:?} does not match {}", game.install_dir.display()));
     }
@@ -1597,11 +1587,7 @@ fn read_and_validate_water_backup(backup_dir: &Path) -> Result<BackupLayout, Str
 
     let acf_path = backup_dir.join(&expected_acf);
     let (_, _, acf_installdir, _, _, _) = parse_and_validate_acf(&acf_path, Some(manifest.app_id))?;
-    let dir_matches = if cfg!(windows) {
-        acf_installdir.eq_ignore_ascii_case(&manifest.install_dir)
-    } else {
-        acf_installdir == manifest.install_dir
-    };
+    let dir_matches = acf_installdir == manifest.install_dir;
     if !dir_matches {
         return Err("appmanifest installdir does not match water-backup.json".into());
     }

@@ -3,8 +3,7 @@
 //! The account list (name, Steam ID, display name, avatar) is a file in the
 //! user's config folder, readable only by them. The credentials — the refresh
 //! token and Steam Guard data — are stored in the OS credential store
-//! (Secret Service / GNOME Keyring / KWallet on Linux, Credential Manager on
-//! Windows, Keychain on macOS), encrypted and locked with the user's login.
+//! (Secret Service via GNOME Keyring or KWallet).
 //!
 //! On headless or minimal Linux systems without a running Secret Service
 //! daemon, credentials gracefully fall back to a `0600` file
@@ -54,17 +53,6 @@ fn fallback_config_dir() -> PathBuf {
         // SAFETY: `getuid()` has no preconditions and never fails.
         let uid = unsafe { libc::getuid() };
         PathBuf::from(format!("/tmp/steaminrust-{uid}"))
-    }
-    #[cfg(windows)]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(|base| PathBuf::from(base).join("SteamInRust"))
-            .unwrap_or_else(|| std::env::temp_dir().join("SteamInRust"))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        std::env::temp_dir().join("SteamInRust")
     }
 }
 

@@ -272,15 +272,8 @@ impl Session {
 
 /// Become the global instance and sign in with the given credentials, waiting
 /// until the engine reports logged-on (or timing out).
-fn sign_in(root: &Path, account: SecretCString, mut token: SecretCString, steam_id: u64, persona: u32, forward_profiles: bool) -> Result<Session, String> {
+fn sign_in(root: &Path, account: SecretCString, mut token: SecretCString, steam_id: u64, persona: u32) -> Result<Session, String> {
     let lib = Lib::open(root)?;
-    if forward_profiles {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        match sys::install_profile_forwarding(root) {
-            Ok(()) => eprintln!("profile forwarding enabled"),
-            Err(e) => eprintln!("profile forwarding unavailable: {e}"),
-        }
-    }
     let (e, pipe, h_user) = global_instance(&lib)?;
     sys::verify_slot(e, user::GETTER)?;
     // SAFETY: getter slot shaped (this, hUser, hPipe), verified in `steamclient`.
@@ -340,7 +333,7 @@ pub fn login(root: &Path) -> Result<(), String> {
     let mut lines = std::io::stdin().lock();
     let (account, token, steam_id) = read_credentials(&mut lines)?;
     let persona = read_persona(&mut lines);
-    let session = sign_in(root, account, token, steam_id, persona, false)?;
+    let session = sign_in(root, account, token, steam_id, persona)?;
     eprintln!("logged on");
     hold();
     session.log_off();
@@ -354,8 +347,7 @@ pub fn serve(root: &Path) -> Result<(), String> {
     let mut lines = std::io::stdin().lock();
     let (account, token, steam_id) = read_credentials(&mut lines)?;
     let persona = read_persona(&mut lines);
-    let forward_profiles = std::env::var_os("WATER_STEAMHOST_PROFILE_FORWARDING").is_some_and(|value| value == "1");
-    let session = sign_in(root, account, token, steam_id, persona, forward_profiles)?;
+    let session = sign_in(root, account, token, steam_id, persona)?;
     println!("{READY}");
     use std::io::Write;
     if let Err(e) = std::io::stdout().flush() {

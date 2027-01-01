@@ -1,6 +1,3 @@
-// Hide the console window in release builds on Windows.
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-
 mod app;
 mod autoscroll;
 mod bigpicture;
@@ -25,7 +22,6 @@ mod hyprland;
 mod tray;
 #[cfg(target_os = "linux")]
 mod tray_linux;
-mod updater;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
 
@@ -50,10 +46,6 @@ fn main() -> eframe::Result {
     if !separate && links::forward_to_running(request, activation_token.as_deref()) {
         return Ok(());
     }
-    // An update downloaded last time installs now, before the app opens.
-    if !separate && updater::apply_pending_on_start() {
-        return Ok(());
-    }
 
     init_logging();
 
@@ -62,7 +54,7 @@ fn main() -> eframe::Result {
             .with_title(i18n::BRAND)
             // Starts at sign-in size; the app resizes itself after sign-in.
             .with_inner_size([560.0, 400.0])
-            // Our own title bar (see chrome.rs) instead of the Windows one.
+            // Our own title bar (see chrome.rs) instead of system decorations.
             .with_decorations(false)
             .with_transparent(true)
             .with_icon(std::sync::Arc::new(ui::brand::window_icon(256))),
@@ -73,7 +65,7 @@ fn main() -> eframe::Result {
     };
     // "SteamInRust" names the settings folder (and Wayland app id): kept so
     // existing settings carry over to Water.
-    ui::native::run("SteamInRust", options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))))
+    eframe::run_native("SteamInRust", options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))))
 }
 
 /// glibc's malloc raises its mmap threshold (up to 32 MiB) each time a big
@@ -146,8 +138,7 @@ fn open_log_file(dir: &std::path::Path) -> Option<std::fs::File> {
 }
 
 /// Log to the terminal and to `water.log` in the settings folder (the
-/// last run's log is kept as `water.old.log`). On Windows the app has no
-/// console, so the file is the only log a player can send.
+/// last run’s log is kept as `water.old.log`).
 fn init_logging() {
     use tracing_subscriber::prelude::*;
     let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,eframe=warn,egui_glow=warn".into());

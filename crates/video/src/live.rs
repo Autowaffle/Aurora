@@ -191,7 +191,6 @@ pub struct LivePlayer {
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
     has_frame: Arc<AtomicBool>,
-    #[cfg(not(windows))]
     procs: Arc<Mutex<Vec<std::process::Child>>>,
 }
 
@@ -208,7 +207,6 @@ impl LivePlayer {
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let has_frame = Arc::new(AtomicBool::new(false));
 
-        #[cfg(not(windows))]
         let procs: Arc<Mutex<Vec<std::process::Child>>> = Arc::new(Mutex::new(Vec::new()));
 
         let validated_url = match validate_live_hls_url(&url) {
@@ -219,7 +217,6 @@ impl LivePlayer {
             }
         };
 
-        #[cfg(not(windows))]
         if let Some(url) = validated_url {
             use std::io::{BufRead, Read};
             use std::os::fd::OwnedFd;
@@ -478,11 +475,6 @@ impl LivePlayer {
             }
         }
 
-        #[cfg(windows)]
-        {
-            let _ = (ctx, validated_url, auth_params);
-            *error.lock().unwrap() = Some("Live broadcast playback is currently supported on Linux (ffmpeg).".into());
-        }
 
         Self {
             dvr,
@@ -493,7 +485,6 @@ impl LivePlayer {
             stop,
             error,
             has_frame,
-            #[cfg(not(windows))]
             procs,
         }
     }
@@ -600,7 +591,6 @@ impl LivePlayer {
 impl Drop for LivePlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        #[cfg(not(windows))]
         if let Ok(mut list) = self.procs.lock() {
             for mut child in list.drain(..) {
                 let _ = child.kill();
@@ -669,7 +659,6 @@ mod tests {
         assert_eq!(st.current_frame().unwrap().pixels[0].r(), 19);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn rewrites_hls_auth_params_for_playlists_maps_and_segments() {
         let auth = "&token=ip=1.2.3.4~hmac=abc";
@@ -718,7 +707,6 @@ mod tests {
     }
 }
 
-#[cfg(not(windows))]
 fn append_auth(url: &str, auth: &str) -> String {
     if auth.is_empty() || url.contains("token=") {
         return url.to_string();
@@ -731,7 +719,6 @@ fn append_auth(url: &str, auth: &str) -> String {
     }
 }
 
-#[cfg(not(windows))]
 fn register_playlist(playlists: &mut Vec<String>, url: &str) -> usize {
     if let Some(pos) = playlists.iter().position(|u| u == url) {
         pos
@@ -742,7 +729,6 @@ fn register_playlist(playlists: &mut Vec<String>, url: &str) -> usize {
     }
 }
 
-#[cfg(not(windows))]
 fn rewrite_hls_playlist(body: &str, auth: &str, base_local: &str, playlists: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(body.len() + 512);
     for raw in body.lines() {
@@ -782,7 +768,6 @@ fn rewrite_hls_playlist(body: &str, auth: &str, base_local: &str, playlists: &mu
     out
 }
 
-#[cfg(not(windows))]
 fn start_hls_auth_proxy(master_url: String, auth_params: String, stop: Arc<AtomicBool>) -> std::io::Result<String> {
     use std::io::{Read, Write};
     use std::net::TcpListener;
