@@ -8,8 +8,6 @@ permissions:
   contents: read
 
 jobs:
-  # PR titles become changelog lines and decide the next version
-  # ("feat: …" = new feature, "fix: …" = bug fix), so check them.
   pr-title:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

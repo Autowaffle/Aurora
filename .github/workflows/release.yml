@@ -1,18 +1,8 @@
-# Releases happen when the version goes up: bump `version` in Cargo.toml and
-# push to main. If there is no tag vX.Y.Z for that version yet, this builds
-#   - Linux: Water-Linux-x86_64.tar.gz (+ .sha256), an AppImage (+ .zsync + .sha256), an Arch package, a .deb, an RPM and an experimental Flatpak
-# Use the manual Build workflow for PR checks and test artifacts.
-#
-# Run it by hand (Actions → Release → Run workflow) to build the files; on
-# main it publishes only if the version isn't released yet. Run by hand on
-# any other branch (or with "Test build" ticked) it publishes a prerelease
-# tagged vX.Y.Z-test.N for testers. The real vX.Y.Z stays free for main.
+# Run manually on main to publish the workspace version. Test builds and
+# runs on other branches publish prereleases. Use Build for artifacts only.
 name: Release
 
 on:
-  push:
-    branches: [main]
-    paths: [Cargo.toml]
   workflow_dispatch:
     inputs:
       test:
@@ -23,7 +13,7 @@ on:
 permissions:
   contents: read
 
-# Two quick pushes never race to publish the same version.
+# Serialize release requests so they cannot race to publish the same tag.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -38,23 +28,13 @@ jobs:
       prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
       - name: Is this version released yet?
         id: v
         env:
-          TEST: ${{ github.event_name == 'workflow_dispatch' && (inputs.test || github.ref != 'refs/heads/main') }}
+          TEST: ${{ inputs.test || github.ref != 'refs/heads/main' }}
         run: |
           v=$(sed -n 's/^version = "\(.*\)".*/\1/p' Cargo.toml | head -n1)
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          # An initial fork may have no tags. A workspace edit alone must not publish it.
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            previous=$(git show HEAD^:Cargo.toml | sed -n 's/^version = "\(.*\)".*/\1/p' | head -n1)
-            if [ "$previous" = "$v" ]; then
-              echo "release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
           if [ "$TEST" = "true" ]; then
             # A test build: its own tag, never the release's.
             echo "tag=v$v-test.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
@@ -65,7 +45,8 @@ jobs:
           fi
           echo "tag=v$v" >> "$GITHUB_OUTPUT"
           echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$v" > /dev/null; then
+          existing=$(git ls-remote --tags origin "refs/tags/v$v")
+          if [ -n "$existing" ]; then
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "v$v is already tagged: nothing to release."
           else
@@ -75,7 +56,7 @@ jobs:
 
   proton:
     needs: version
-    if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.version.outputs.release == 'true'
     uses: ./.github/workflows/proton.yml
 
   linux:
