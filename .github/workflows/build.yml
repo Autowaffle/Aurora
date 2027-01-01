@@ -7,7 +7,11 @@ on:
   workflow_dispatch:
 
 jobs:
+  proton:
+    uses: ./.github/workflows/proton.yml
+
   linux:
+    needs: proton
     # The oldest supported runner: binaries need the glibc they're built on.
     runs-on: ubuntu-22.04
     steps:
@@ -19,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ffmpeg cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+            ffmpeg cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
             libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libudev-dev
 
       - name: Build bundled libSDL3.so.0 (gamepad/HIDAPI/haptic/sensor)
@@ -43,7 +47,7 @@ jobs:
           ls -lh "$RUNNER_TEMP/libSDL3.so.0"
 
       - name: Rust (stable)
-        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu,i686-pc-windows-gnu
+        run: rustup toolchain install stable --profile minimal
 
       - uses: Swatinem/rust-cache@v2
 
@@ -66,8 +70,10 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace --exclude steamclient --lib --bins
 
-      - name: Cross-compile the Proton game libraries
-        run: tools/build-proton-client.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: proton
+          path: target/release
 
       - name: Package
         run: |

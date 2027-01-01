@@ -73,9 +73,13 @@ jobs:
             echo "v$v is new: building and releasing it."
           fi
 
-  linux:
+  proton:
     needs: version
     if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/proton.yml
+
+  linux:
+    needs: proton
     # The oldest supported runner: binaries need the glibc they're built on.
     runs-on: ubuntu-22.04
     steps:
@@ -87,7 +91,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
             libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libudev-dev
 
       - name: Build bundled libSDL3.so.0 (gamepad/HIDAPI/haptic/sensor)
@@ -111,7 +115,7 @@ jobs:
           ls -lh "$RUNNER_TEMP/libSDL3.so.0"
 
       - name: Rust (stable)
-        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu,i686-pc-windows-gnu
+        run: rustup toolchain install stable --profile minimal
 
       - uses: Swatinem/rust-cache@v2
 
@@ -134,8 +138,10 @@ jobs:
             fi
           done
 
-      - name: Cross-compile the Proton game libraries
-        run: tools/build-proton-client.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: proton
+          path: target/release
 
       - name: Package
         run: |
@@ -170,8 +176,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          name: linux
           path: dist
-          merge-multiple: true
 
       # An Arch package of the same files (packaging/arch/PKGBUILD), built in
       # an Arch container. Arch sorts X.Y.ZrcN below X.Y.Z. Preserve the

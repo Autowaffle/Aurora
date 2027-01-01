@@ -27,8 +27,11 @@ Water over loopback TCP. Native Linux games use the installed Steam engine.
 
 ### Building the Proton libraries
 
-Install both MinGW-w64 GCC cross-compilers on Linux. On Ubuntu the packages
-are `gcc-mingw-w64-x86-64` and `gcc-mingw-w64-i686`. From the repository root run
+Install both MinGW-w64 GCC cross-compilers on Linux. CI uses MinGW-w64 11
+from Ubuntu 24.04's `gcc-mingw-w64-x86-64` and `gcc-mingw-w64-i686` packages.
+Ubuntu 22.04's MinGW-w64 8 lacks `GetHostNameW@8` for the 32-bit build.
+
+From the repository root run
 
 ```sh
 rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
