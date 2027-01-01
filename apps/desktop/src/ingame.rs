@@ -7,6 +7,7 @@
 //! the DLL to draw on top of the game's frames.
 
 mod controller;
+pub(crate) use controller::hold_focus_in_popup;
 
 use crate::bigpicture::OverlayPad;
 use client::ingame::Conn;
@@ -361,6 +362,7 @@ impl Session {
         let mut next = Vec::new();
         let mut out = self.ctx.run_ui(raw, |root| {
             ui(&mut *root);
+            self.controller.in_popup = self.controller.highlighting && hold_focus_in_popup(root.ctx());
             next = self.controller.show_highlight(root.ctx(), accent);
         });
         // The highlight moves at the end of a frame: draw it in the next one.

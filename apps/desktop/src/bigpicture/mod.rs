@@ -280,6 +280,8 @@ pub struct BigPicture {
     wheel: f32,
     pub launch_dialog: bool,
     modal_keys: Vec<(egui::Key, egui::Modifiers)>,
+    /// A on an item of an open dropdown: click it there next frame.
+    modal_click: Option<egui::Pos2>,
     reviews_requested: Option<(AppId, i18n::Lang)>,
     review_cursor: Option<String>,
 }
@@ -448,6 +450,10 @@ impl BigPicture {
                 raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
             }
         }
+        if let Some(pos) = self.modal_click.take() {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            raw.events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
+        }
         let delta = std::mem::take(&mut self.wheel);
         if delta != 0.0 {
             if let Some(rect) = raw.screen_rect {
@@ -467,6 +473,7 @@ impl BigPicture {
         self.queued.clear();
         self.pointer_hint = None;
         self.modal_keys.clear();
+        self.modal_click = None;
         if was_active {
             if !self.windowed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -925,15 +932,25 @@ impl BigPicture {
             }
         }
         let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input();
-        let mut presses = if embedded_typing || self.launch_dialog {
+        // A dropdown on an embedded page takes the D-pad, like a launch dialog.
+        let in_popup = matches!(page, Page::Embedded(..)) && !drawer_open && crate::ingame::hold_focus_in_popup(&ctx);
+        let modal = self.launch_dialog || in_popup;
+        let mut presses = if embedded_typing || modal {
             self.drain_presses(Vec::new(), now)
         } else {
             self.drain_pad_and_keys(&ctx, typing)
         };
 
-        if self.launch_dialog {
+        if modal {
             for (press, _) in presses.drain(..) {
                 let key = match press {
+                    // A dropdown closes on a real click, not on Enter.
+                    Press::A if in_popup => {
+                        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));
+                        self.modal_click = focused.map(|item| item.rect.center());
+                        ctx.request_repaint();
+                        continue;
+                    }
                     Press::A => (egui::Key::Enter, egui::Modifiers::NONE),
                     Press::B => (egui::Key::Escape, egui::Modifiers::NONE),
                     Press::Move(Dir::Left | Dir::Up) => (egui::Key::Tab, egui::Modifiers::SHIFT),
