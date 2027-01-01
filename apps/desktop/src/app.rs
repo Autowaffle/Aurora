@@ -1972,6 +1972,35 @@ fn sync_texture(
 mod tests {
     use super::{Prefs, clamp_position_to_monitor, clamp_window_to_monitor, safe_work_area};
 
+    /// Water has to read back what it writes: one value it can't parse takes
+    /// every preference with it.
+    #[test]
+    fn a_saved_controller_layout_survives_a_restart() {
+        struct Memory(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Memory {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+        let id = client::LayoutId::try_from("9cc4484af1fadeaa0cc8e108a2a0ff93".to_string()).unwrap();
+        let file = client::TemplateFileName::try_from("mine.vdf".to_string()).unwrap();
+        let mut prefs = Prefs { scroll_speed: 2.5, ..Prefs::default() };
+        prefs.controller_bindings.insert(620, client::BindingChoice::Custom(id));
+        prefs.controller_bindings.insert(730, client::BindingChoice::Template(client::TemplateChoice::Installed(file)));
+        let mut storage = Memory(Default::default());
+        eframe::set_value(&mut storage, "prefs", &prefs);
+        let restored: Prefs = eframe::get_value(&storage, "prefs").expect("the preferences parse");
+        assert_eq!(restored.controller_bindings, prefs.controller_bindings);
+        assert_eq!(restored.scroll_speed, 2.5);
+    }
+
     #[test]
     fn steam_deck_1280x800_window_clamping_clears_kde_taskbar() {
         let deck = [1280.0, 800.0];
