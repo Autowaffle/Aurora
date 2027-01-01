@@ -10,9 +10,14 @@ pub struct VirtualPadState {
     pub rt: u8,
 }
 
+pub const XBOX_360: (u16, u16) = (0x045e, 0x028e);
+/// Steam's own virtual pad, which games and SDL know as an Xbox 360 pad too.
+/// For when the real one is an Xbox 360 pad and has to be hidden by its id.
+pub const STEAM_VIRTUAL: (u16, u16) = (0x28de, 0x11ff);
+
 #[cfg(target_os = "linux")]
 #[path = "vpad_linux.rs"]
-mod linux;
+pub(crate) mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{VirtualXboxPad, is_available};

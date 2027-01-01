@@ -287,10 +287,14 @@ impl LayoutDocument {
             let Some(group) = groups.get(id) else { continue };
             if let Some(control) = Control::from_steam(source, "") {
                 let output = match group.str("mode") {
-                    Some("absolute_mouse" | "relative_mouse" | "mouse_joystick") => Some(Output::MouseMove),
+                    Some("absolute_mouse" | "relative_mouse" | "joystick_mouse" | "mouse_joystick") => Some(Output::MouseMove),
                     Some("joystick_move") if Control::stick(source).is_some() && group.obj("gameactions").is_none() => {
-                        let swap = group.path(&["settings"]).and_then(|s| s.str("output_joystick")) == Some("1");
-                        Some(Output::Pad(if swap { Control::RightStick } else { Control::LeftStick }))
+                        Some(match group.obj("settings").and_then(|s| s.str("output_joystick")) {
+                            Some("0") => Output::Pad(Control::LeftStick),
+                            Some("1") => Output::Pad(Control::RightStick),
+                            Some("2" | "3") => Output::MouseMove,
+                            _ => Output::Pad(control),
+                        })
                     }
                     _ => None,
                 };
@@ -329,7 +333,11 @@ macro_rules! controls {
             pub fn name(self) -> &'static str {
                 match self { $(Self::$id => $name),+ }
             }
+            /// Steam varies the case of names and has two for the left stick.
             pub fn from_steam(source: &str, input: &str) -> Option<Self> {
+                let (source, input) = (source.to_ascii_lowercase(), input.to_ascii_lowercase());
+                let source = match source.as_str() { "joystick" => "left_joystick", "switches" => "switch", other => other };
+                let input = if source.ends_with("_trigger") && input == "click" { "edge" } else { &input };
                 match (source, input) { $(($source, $input) => Some(Self::$id),)+ _ => None }
             }
             pub fn steam(self) -> (&'static str, &'static str) {
@@ -378,6 +386,9 @@ impl Control {
         Self::ALL.iter().copied().find(|c| c.name().eq_ignore_ascii_case(name)).or_else(|| match name.to_ascii_uppercase().as_str() {
             "LEFT_BUMPER" | "SHOULDER_LEFT" => Some(Self::LB),
             "RIGHT_BUMPER" | "SHOULDER_RIGHT" => Some(Self::RB),
+            "TRIGGER_LEFT" => Some(Self::LT), "TRIGGER_RIGHT" => Some(Self::RT),
+            "JOYSTICK_LEFT" => Some(Self::L3), "JOYSTICK_RIGHT" => Some(Self::R3),
+            "SELECT" => Some(Self::Back),
             "LEFT_TRIGGER" => Some(Self::LT), "RIGHT_TRIGGER" => Some(Self::RT),
             "LEFT_STICK" => Some(Self::L3), "RIGHT_STICK" => Some(Self::R3),
             "DPAD_UP" => Some(Self::Up), "DPAD_DOWN" => Some(Self::Down),
@@ -431,13 +442,18 @@ impl Output {
                 let control = Control::named(value)?;
                 control.pad_output().then_some(Self::Pad(control))
             }
+            "mouse_wheel" => match value.to_ascii_uppercase().as_str() {
+                "SCROLL_UP" => Some(Self::Wheel(1)),
+                "SCROLL_DOWN" => Some(Self::Wheel(-1)),
+                _ => None,
+            },
             "key_press" => key_code(value).map(Self::Key),
             "mouse_button" => match value.to_ascii_uppercase().as_str() {
                 "LEFT" | "1" => Some(Self::MouseButton(1)),
                 "RIGHT" | "2" => Some(Self::MouseButton(2)),
                 "MIDDLE" | "3" => Some(Self::MouseButton(3)),
-                "4" => Some(Self::MouseButton(4)),
-                "5" => Some(Self::MouseButton(5)),
+                "BACK" | "4" => Some(Self::MouseButton(4)),
+                "FORWARD" | "5" => Some(Self::MouseButton(5)),
                 "WHEEL_UP" => Some(Self::Wheel(1)),
                 "WHEEL_DOWN" => Some(Self::Wheel(-1)),
                 _ => None,
@@ -488,6 +504,7 @@ pub fn key_name(vk: u16) -> String {
         0x10 => "Shift".into(),
         0x11 => "Ctrl".into(),
         0x12 => "Alt".into(),
+        0x14 => "Caps Lock".into(),
         0x1b => "Esc".into(),
         0x20 => "Space".into(),
         0x21 => "Page Up".into(),
@@ -501,6 +518,17 @@ pub fn key_name(vk: u16) -> String {
         0x2d => "Insert".into(),
         0x2e => "Delete".into(),
         0x30..=0x39 | 0x41..=0x5a => (vk as u8 as char).to_string(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0xa1 => "Right Shift".into(),
+        0xa3 => "Right Ctrl".into(),
+        0xa5 => "Right Alt".into(),
+        0xad => "Mute".into(),
+        0xae => "Volume Down".into(),
+        0xaf => "Volume Up".into(),
+        0xb0 => "Next Track".into(),
+        0xb1 => "Previous Track".into(),
+        0xb2 => "Stop".into(),
+        0xb3 => "Play".into(),
         0x70..=0x87 => format!("F{}", vk - 0x6f),
         0xba => ";".into(),
         0xbb => "=".into(),
@@ -524,19 +552,25 @@ pub fn key_code(key: &str) -> Option<u16> {
         [c] if c.is_ascii_alphanumeric() => u16::from(*c),
         _ => match name {
             "BACKSPACE" => 0x08, "TAB" => 0x09, "ENTER" | "RETURN" => 0x0d,
-            "SHIFT" | "LSHIFT" => 0x10, "CTRL" | "LCTRL" | "CONTROL" => 0x11,
-            "ALT" | "LALT" => 0x12, "ESC" | "ESCAPE" => 0x1b, "SPACE" => 0x20,
-            "PAGEUP" | "PGUP" => 0x21, "PAGEDOWN" | "PGDN" => 0x22,
+            "SHIFT" | "LSHIFT" | "LEFT_SHIFT" => 0x10, "CTRL" | "LCTRL" | "CONTROL" | "LEFT_CONTROL" => 0x11,
+            "ALT" | "LALT" | "LEFT_ALT" => 0x12, "ESC" | "ESCAPE" => 0x1b, "SPACE" => 0x20,
+            "PAGEUP" | "PAGE_UP" | "PGUP" => 0x21, "PAGEDOWN" | "PAGE_DOWN" | "PGDN" => 0x22,
             "END" => 0x23, "HOME" => 0x24,
-            "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28,
+            "LEFT" | "LEFT_ARROW" => 0x25, "UP" | "UP_ARROW" => 0x26,
+            "RIGHT" | "RIGHT_ARROW" => 0x27, "DOWN" | "DOWN_ARROW" => 0x28,
+            "CAPSLOCK" | "CAPS_LOCK" => 0x14,
+            "RIGHT_SHIFT" | "RSHIFT" => 0xa1, "RIGHT_CONTROL" | "RCTRL" => 0xa3, "RIGHT_ALT" | "RALT" => 0xa5,
+            "MUTE" | "VOLUME_MUTE" => 0xad, "VOLUME_DOWN" => 0xae, "VOLUME_UP" => 0xaf,
+            "NEXT_TRACK" => 0xb0, "PREV_TRACK" => 0xb1, "STOP" => 0xb2, "PLAY" => 0xb3,
             "INSERT" => 0x2d, "DELETE" => 0x2e,
             "SEMICOLON" => 0xba, "EQUAL" | "EQUALS" => 0xbb, "COMMA" => 0xbc,
-            "MINUS" => 0xbd, "PERIOD" => 0xbe, "SLASH" => 0xbf, "BACKQUOTE" => 0xc0,
-            "LEFTBRACKET" => 0xdb, "BACKSLASH" => 0xdc, "RIGHTBRACKET" => 0xdd,
-            "APOSTROPHE" => 0xde,
+            "MINUS" | "DASH" => 0xbd, "PERIOD" => 0xbe, "SLASH" | "FORWARD_SLASH" => 0xbf, "BACKQUOTE" | "BACK_TICK" => 0xc0,
+            "LEFTBRACKET" | "LEFT_BRACKET" => 0xdb, "BACKSLASH" | "BACK_SLASH" => 0xdc, "RIGHTBRACKET" | "RIGHT_BRACKET" => 0xdd,
+            "APOSTROPHE" | "SINGLE_QUOTE" => 0xde,
+            _ if let Some(digit) = name.strip_prefix("KEYPAD_").and_then(|n| n.parse::<u16>().ok()).filter(|n| *n <= 9) => 0x60 + digit,
             _ if name.starts_with("F") => 0x6f + name[1..].parse::<u16>().ok().filter(|f| (1..=24).contains(f))?,
             _ => u16::from_str_radix(name.strip_prefix("VK_")?, 16).ok()?,
         },
     };
-    (matches!(code, 0x08 | 0x09 | 0x0d | 0x10..=0x12 | 0x1b | 0x20..=0x28 | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x87 | 0xba..=0xc0 | 0xdb..=0xde)).then_some(code)
+    (matches!(code, 0x08 | 0x09 | 0x0d | 0x10..=0x12 | 0x14 | 0x1b | 0x20..=0x28 | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x87 | 0xa0..=0xa5 | 0xad..=0xb3 | 0xba..=0xc0 | 0xdb..=0xde)).then_some(code)
 }

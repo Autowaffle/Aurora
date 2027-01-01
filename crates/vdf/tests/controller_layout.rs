@@ -1,4 +1,4 @@
-use vdf::controller::{LayoutDocument, MAX_ACTIONS_PER_INPUT};
+use vdf::controller::{Control, LayoutDocument, MAX_ACTIONS_PER_INPUT, Output};
 
 #[test]
 fn preserves_unknown_fields_and_ordered_duplicates() {
@@ -15,4 +15,19 @@ fn rejects_action_amplification_through_repeated_preset_references() {
         r#""controller_mappings" {{ "group" {{ "id" "1" "inputs" {{ "button_a" {{ "activators" {{ "Full_Press" {{ "bindings" {{ {bindings} }} }} }} }} }} }} "preset" {{ "name" "Example" "group_source_bindings" {{ "1" "button_diamond active" "1" "button_diamond active" }} }} }}"#
     );
     assert!(LayoutDocument::parse(&cfg).is_err());
+}
+
+#[test]
+fn reads_the_names_steam_writes() {
+    let map = LayoutDocument::parse(r#""controller_mappings" {
+        "group" { "id" "0" "mode" "four_buttons" "inputs" { "button_B" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button X, , " } } } } } }
+        "group" { "id" "1" "mode" "joystick_move" "inputs" { "click" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button JOYSTICK_RIGHT, , " } } } } } }
+        "group" { "id" "2" "mode" "joystick_move" }
+        "group" { "id" "3" "mode" "switches" "inputs" { "button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button select, , " "binding" "key_press LEFT_SHIFT" } } } } } }
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "button_diamond active" "1" "joystick active" "2" "right_joystick active" "3" "switch active" } } }"#).unwrap().legacy_map();
+    assert_eq!(map.0[&Control::B], [Output::Pad(Control::X)]);
+    assert_eq!(map.0[&Control::LeftStick], [Output::Pad(Control::LeftStick)]);
+    assert_eq!(map.0[&Control::L3], [Output::Pad(Control::R3)]);
+    assert_eq!(map.0[&Control::RightStick], [Output::Pad(Control::RightStick)]);
+    assert_eq!(map.0[&Control::Back], [Output::Pad(Control::Back), Output::Key(0x10)]);
 }

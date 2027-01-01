@@ -553,8 +553,8 @@ struct Online {
     launch_layouts: HashMap<AppId, std::sync::Arc<tokio::sync::Mutex<crate::input_config::LaunchLayout>>>,
     /// Games we read non-Xbox controllers for (see pads.rs).
     pad_users: HashSet<AppId>,
-    /// Games backed by OS virtual Xbox 360 pads (`app_id -> include_xbox`).
-    vpad_users: HashMap<AppId, bool>,
+    /// Games whose controllers go through virtual Xbox 360 pads.
+    controller_sessions: HashMap<AppId, crate::steam_controls::ControllerSession>,
     /// Games the official Steam client runs (anti-cheat), by install folder.
     official: HashMap<AppId, std::path::PathBuf>,
     /// Games stopped because their Steam DRM refused our steamclient: Play
@@ -684,7 +684,7 @@ async fn online(
         launch_tokens: HashMap::new(),
         launch_layouts: HashMap::new(),
         pad_users: HashSet::new(),
-        vpad_users: HashMap::new(),
+        controller_sessions: HashMap::new(),
         official: HashMap::new(),
         drm_relaunch: Default::default(),
         country: String::new(),
@@ -1107,6 +1107,7 @@ async fn online(
                 }
                 Some(Command::CloudSettings { steam_root, disabled }) => {
                     st.steam_root = steam_root;
+                    st.refresh_steam_controls();
                     st.cloud_off = disabled.into_iter().collect();
                 }
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
@@ -1888,9 +1889,7 @@ async fn online(
                 if st.pad_users.remove(&app_id) {
                     crate::pads::stop();
                 }
-                if let Some(include_xbox) = st.vpad_users.remove(&app_id) {
-                    crate::pads::stop_virtual_pads(include_xbox);
-                }
+                st.controller_sessions.remove(&app_id);
                 if let Some(token) = st.launch_tokens.remove(&app_id) {
                     st.ipc.forget(&token);
                     crate::ipc::game_closed(&conn, &st.auth, app_id);
@@ -3262,6 +3261,27 @@ impl Online {
         Some(crate::cloud::Target { app_id, steam_id: self.me, install_dir: install_dir.to_path_buf(), steam_root: self.steam_root.clone(), config: Some(config), cell_id: self.cell_id, prefix_user })
     }
 
+    /// Take over what changed in Steam's controller settings.
+    fn refresh_steam_controls(&self) {
+        crate::steam_controls::refresh(self.steam_root.as_deref().unwrap_or(std::path::Path::new("")), model::account_id(self.me));
+    }
+
+    /// Translate the controllers for a launch, if the game needs it.
+    fn begin_controllers(&self, app_id: AppId, dir: &std::path::Path, launch_mode: u8, native_actions: bool, sink: &Sink) -> Option<crate::steam_controls::ControllerSession> {
+        let game = crate::steam_controls::Game {
+            app_id,
+            steam_app_id: app_id,
+            steam_name: app_id.to_string(),
+            install_dir: dir.to_path_buf(),
+            launch_mode,
+            native_actions,
+        };
+        let sink = sink.clone();
+        crate::steam_controls::begin(game, (self.link == Link::Online).then(|| self.conn.clone()), move |source| {
+            sink(Event::ControllerLayoutApplied { app_id, source });
+        })
+    }
+
     fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, controller: u8) -> crate::LaunchMode {
         if self.link == Link::Online {
             launch::mode_for_launch(app, dir, controller)
@@ -3291,6 +3311,7 @@ impl Online {
             sink(Event::Error(format!("{} is already running", app.name)));
             return Ok(());
         }
+        self.refresh_steam_controls();
         let mode = self.game_launch_mode(app, dir, args.controller);
         // The available Steam route can change during shader compilation.
         if launch::needs_anti_cheat_warning(app, dir, &mode) {
@@ -3340,32 +3361,11 @@ impl Online {
                 } else {
                     None
                 };
-                let needs_vpad = launch::needs_water_input_route(app_id, args.controller);
-                let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
-                let include_xbox = ctrl_override == 1
-                    || crate::input_config::app_binding(app_id) != crate::input_config::BindingChoice::Auto;
-                let vpad_started = if needs_vpad {
-                    if crate::pads::start_virtual_pads(include_xbox) {
-                        self.vpad_users.insert(app_id, include_xbox);
-                        tracing::info!(
-                            "controllers: HeadlessHost launch for {} using {} virtual Xbox 360 pad",
-                            app.name,
-                            crate::pads::virtual_pad_backend()
-                        );
-                        true
-                    } else {
-                        tracing::warn!(
-                            "controllers: HeadlessHost launch for {} needs controller translation, but {} is unavailable ({})",
-                            app.name,
-                            crate::pads::virtual_pad_backend(),
-                            crate::pads::virtual_pad_hint()
-                        );
-                        false
-                    }
-                } else {
-                    false
-                };
-                sink(Event::ControllerLayoutRoute { app_id, enabled: false });
+                let controllers = self.begin_controllers(app_id, dir, args.controller, false, sink);
+                let vpad_started = controllers.is_some();
+                // Water runs the layout itself there, so another one can take over mid-game.
+                sink(Event::ControllerLayoutRoute { app_id, enabled: vpad_started && cfg!(target_os = "linux") });
+                self.controller_sessions.extend(controllers.map(|c| (app_id, c)));
                 let (tx, sink, args, dir2) = (exit_tx.clone(), sink.clone(), args.clone(), dir.to_path_buf());
                 tokio::task::spawn_blocking(move || {
                     let started = || sink(Event::GameStarted { app_id });
@@ -3390,19 +3390,13 @@ impl Online {
                     return Ok(());
                 }
                 let token = self.ipc.register(app_id);
-                let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
+                let ctrl_override = crate::steam_controls::effective_mode(app_id, app_id, args.controller);
                 let input_decision = crate::pads::resolve_steam_input(ctrl_override, &crate::pads::settings().families);
                 let pads = (input_decision.enabled && input_decision.use_shm_bridge)
                     .then(crate::pads::start)
                     .flatten();
-                let (vpad_started, vpad_include_xbox) = {
-                    let include_xbox = ctrl_override == 1
-                        || crate::input_config::app_binding(app_id) != crate::input_config::BindingChoice::Auto;
-                    let ok = input_decision.enabled
-                        && launch::needs_water_input_route(app_id, args.controller)
-                        && crate::pads::start_virtual_pads(include_xbox);
-                    (ok, include_xbox)
-                };
+                // Windows games there see the pads through the shared memory instead.
+                let controllers = self.begin_controllers(app_id, dir, args.controller, true, sink);
                 #[cfg(target_os = "linux")]
                 let overlay = if launch::app_overlay_enabled(app_id) {
                     self.ipc.overlay_port().map(|port| (port, token.clone()))
@@ -3412,13 +3406,10 @@ impl Online {
                 #[cfg(not(target_os = "linux"))]
                 let overlay: Option<(u16, String)> = None;
                 let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                let started = launch::spawn_with_steamclient(app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, vpad_started);
+                let started = launch::spawn_with_steamclient(app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, controllers.is_some());
                 if started.is_err() {
                     if pads.is_some() {
                         crate::pads::stop();
-                    }
-                    if vpad_started {
-                        crate::pads::stop_virtual_pads(vpad_include_xbox);
                     }
                 }
                 match started {
@@ -3426,9 +3417,7 @@ impl Online {
                         if pads.is_some() {
                             self.pad_users.insert(app_id);
                         }
-                        if vpad_started {
-                            self.vpad_users.insert(app_id, vpad_include_xbox);
-                        }
+                        self.controller_sessions.extend(controllers.map(|c| (app_id, c)));
                         self.launch_tokens.insert(app_id, token.clone());
                         if input_decision.enabled {
                             self.launch_layouts.insert(app_id, Default::default());
@@ -3455,8 +3444,10 @@ impl Online {
                 #[cfg(not(target_os = "linux"))]
                 let overlay: Option<(u16, String)> = None;
                 let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                match launch::spawn(app, dir, args, ov) {
+                let controllers = (cfg!(target_os = "linux")).then(|| self.begin_controllers(app_id, dir, args.controller, false, sink)).flatten();
+                match launch::spawn(app, dir, args, ov, controllers.is_some()) {
                     Ok(child) => {
+                        self.controller_sessions.extend(controllers.map(|c| (app_id, c)));
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);
                         }
@@ -3805,6 +3796,8 @@ impl Online {
                     .unwrap_or_default();
                 let dir = self.launched_dirs.get(&app_id).cloned().unwrap_or_default();
                 let online = self.link == Link::Online;
+                // The virtual pad already is what the layout makes of the controller.
+                let translated = self.controller_sessions.contains_key(&app_id);
                 tokio::spawn(async move {
                     let mut cache = cache.lock().await;
                     let (mut generation, mut choice) = crate::input_config::selection(app_id);
@@ -3812,8 +3805,10 @@ impl Online {
                         if cache.current.as_ref().is_some_and(|(current, _)| *current == generation) {
                             break;
                         }
+                        let name = app_id.to_string();
+                        let steam = crate::steam_controls::first_pad().map(|pad| (name.as_str(), pad));
                         let layout = crate::input_config::resolve_layout(
-                            online.then_some(&conn), app_id, model::account_id(me), &root, &dir, &choice, None,
+                            online.then_some(&conn), app_id, model::account_id(me), &root, &dir, &choice, None, steam,
                         ).await;
                         let latest = crate::input_config::selection(app_id);
                         if latest.0 == generation {
@@ -3823,10 +3818,11 @@ impl Online {
                         (generation, choice) = latest;
                     }
                     let (revision, layout) = cache.current.as_ref().unwrap();
+                    let text = if translated && !layout.has_native_actions() { String::new() } else { layout.text.clone() };
                     let response = match req {
-                        Request::InputConfig => Reply::InputConfig { bindings: layout.text.clone(), source: layout.source.clone() },
+                        Request::InputConfig => Reply::InputConfig { bindings: text, source: layout.source.clone() },
                         Request::InputLayout { known_revision } if known_revision == Some(*revision) => Reply::Ok,
-                        _ => Reply::InputLayout { revision: *revision, bindings: layout.text.clone(), source: layout.source.clone() },
+                        _ => Reply::InputLayout { revision: *revision, bindings: text, source: layout.source.clone() },
                     };
                     let _ = reply.send(response);
                 });

@@ -155,11 +155,19 @@ impl FamilyToggles {
 }
 
 /// Persisted global controller settings (Steam Input family toggles + calibration).
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ControllerSettings {
     pub families: FamilyToggles,
     pub calibration: PadCalibration,
+    /// Follow the controller setup of the installed Steam (see [`crate::steam_controls`]).
+    pub steam_import: bool,
+}
+
+impl Default for ControllerSettings {
+    fn default() -> Self {
+        Self { families: FamilyToggles::default(), calibration: PadCalibration::default(), steam_import: true }
+    }
 }
 
 /// Per-launch resolution of `GameSettings.controller` (`0` default, `1` enable, `2` disable)
@@ -330,6 +338,52 @@ pub struct LauncherPadFrame {
     pub pads: Vec<LauncherPadSample>,
 }
 
+/// A model of controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PadId {
+    pub vendor: u16,
+    pub product: u16,
+    pub family: ControllerFamily,
+}
+
+/// How to translate one model of controller for the running game.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HostPad {
+    /// The layout to run, or a plain gamepad without one.
+    pub layout: Option<std::sync::Arc<vdf::steam_input::Layout>>,
+    /// What runs instead while the guide button is held.
+    pub chords: Option<std::sync::Arc<vdf::steam_input::Layout>>,
+    /// Pass everything on untouched; the game's side applies the layout.
+    pub raw: bool,
+    pub calibration: crate::steam_controls::SteamCalibration,
+}
+
+type HostPads = std::collections::HashMap<PadId, HostPad>;
+
+/// The translation in use.
+struct HostState {
+    owner: u64,
+    /// Changes with the translation, so the reader notices.
+    revision: u64,
+    pads: Option<HostPads>,
+}
+
+static HOST_PADS: Mutex<HostState> = Mutex::new(HostState { owner: 0, revision: 0, pads: None });
+
+/// Set how controllers are translated. `owner` tells games apart, see [`clear_layouts`].
+pub(crate) fn set_layouts(owner: u64, pads: HostPads) {
+    let mut state = HOST_PADS.lock().unwrap_or_else(|e| e.into_inner());
+    *state = HostState { owner, revision: state.revision + 1, pads: Some(pads) };
+}
+
+/// Back to plain gamepads, unless another game has set its layouts since.
+pub(crate) fn clear_layouts(owner: u64) {
+    let mut state = HOST_PADS.lock().unwrap_or_else(|e| e.into_inner());
+    if state.owner == owner {
+        *state = HostState { owner: 0, revision: state.revision + 1, pads: None };
+    }
+}
+
 /// Live inventory of connected controllers used by launch routing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectedPadSummary {
@@ -338,8 +392,12 @@ pub struct ConnectedPadSummary {
     pub non_xbox_enabled: usize,
     /// Physical `(vendor_id, product_id)` pairs of enabled non-Xbox controllers.
     pub non_xbox_vid_pids: Vec<(u16, u16)>,
+    /// Every model with an enabled family.
+    pub pads: Vec<PadId>,
     /// SDL3 mapping strings for connected controllers (`SDL_GAMECONTROLLERCONFIG`).
     pub sdl_mappings: Vec<String>,
+    /// Wheels, flight sticks and anything else SDL has no gamepad mapping for.
+    pub other_joysticks: Vec<(u16, u16)>,
     pub sdl_active: bool,
 }
 
@@ -459,6 +517,7 @@ mod sdl_dyn {
         pub button: unsafe extern "C" fn(Gp, i32) -> bool,
         pub axis: unsafe extern "C" fn(Gp, i32) -> i16,
         pub rumble: unsafe extern "C" fn(Gp, u16, u16, u32) -> bool,
+        pub set_led: Option<unsafe extern "C" fn(Gp, u8, u8, u8) -> bool>,
         pub has_sensor: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub set_sensor_enabled: Option<unsafe extern "C" fn(Gp, i32, bool) -> bool>,
         pub get_sensor_data: Option<unsafe extern "C" fn(Gp, i32, *mut f32, i32) -> bool>,
@@ -553,6 +612,7 @@ mod sdl_dyn {
             button: f!("SDL_GetGamepadButton"),
             axis: f!("SDL_GetGamepadAxis"),
             rumble: f!("SDL_RumbleGamepad"),
+            set_led: opt!("SDL_SetGamepadLED"),
             has_sensor: opt!("SDL_GamepadHasSensor"),
             set_sensor_enabled: opt!("SDL_SetGamepadSensorEnabled"),
             get_sensor_data: opt!("SDL_GetGamepadSensorData"),
@@ -650,6 +710,26 @@ mod sdl_dyn {
         }
     }
 
+    /// USB ids of the joysticks that aren't among the gamepads.
+    pub fn other_joysticks(sdl: &Sdl, gamepads: &[u32]) -> Vec<(u16, u16)> {
+        let Some(get_joys) = sdl.get_joysticks else { return Vec::new() };
+        let mut n = 0;
+        let ids = unsafe { get_joys(&mut n) };
+        if ids.is_null() {
+            return Vec::new();
+        }
+        let list: Vec<u32> = unsafe { std::slice::from_raw_parts(ids, n.max(0) as usize) }.to_vec();
+        unsafe { (sdl.free)(ids.cast()) };
+        list.into_iter()
+            .filter(|id| !gamepads.contains(id))
+            .map(|id| {
+                let vid = sdl.joystick_vendor_for_id.map_or(0, |f| unsafe { f(id) });
+                let pid = sdl.joystick_product_for_id.map_or(0, |f| unsafe { f(id) });
+                (vid, pid)
+            })
+            .collect()
+    }
+
     pub fn sdl() -> Option<&'static Sdl> {
         static SDL: OnceLock<Option<Sdl>> = OnceLock::new();
         SDL.get_or_init(load_sdl).as_ref()
@@ -679,10 +759,6 @@ mod sdl_dyn {
 
     pub fn flip(v: i16) -> i16 {
         (-(v as i32)).clamp(-32768, 32767) as i16
-    }
-
-    pub fn trigger_u8(v: i16) -> u8 {
-        (v.max(0) as u32 * 255 / 32767) as u8
     }
 
     pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], Option<([f32; 3], [f32; 3])>) {
@@ -734,6 +810,17 @@ mod sdl_dyn {
         out
     }
 
+    /// Colour the controller's light, where it has one.
+    pub fn set_light(sdl: &Sdl, gp: Gp, [red, green, blue]: [u8; 3]) {
+        if let Some(set) = sdl.set_led {
+            unsafe { set(gp, red, green, blue) };
+        }
+    }
+
+    pub fn touchpad_count(sdl: &Sdl, gp: Gp) -> i32 {
+        sdl.num_touchpads.map_or(0, |count| unsafe { count(gp) })
+    }
+
     pub fn enable_sensors(sdl: &Sdl, gp: Gp) -> bool {
         let (Some(has), Some(enable)) = (sdl.has_sensor, sdl.set_sensor_enabled) else {
             return false;
@@ -769,8 +856,49 @@ mod sdl_dyn {
 
 static SNAPSHOT: OnceLock<Mutex<DetectionSnapshot>> = OnceLock::new();
 static SUMMARY: OnceLock<Mutex<ConnectedPadSummary>> = OnceLock::new();
+/// Set once a reader has looked for controllers.
+static SUMMARY_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UI_LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FORCE_RESCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What running layouts ask the app to show and do.
+static LAYOUT_UI: Mutex<LayoutUi> = Mutex::new(LayoutUi { menus: BTreeMap::new(), commands: Vec::new() });
+
+struct LayoutUi {
+    /// The on-screen menu of each controller that has one up.
+    menus: BTreeMap<u32, vdf::steam_input::Menu>,
+    commands: Vec<vdf::steam_input::System>,
+}
+
+fn layout_ui() -> std::sync::MutexGuard<'static, LayoutUi> {
+    LAYOUT_UI.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The menu a controller layout has on screen.
+pub fn layout_menu() -> Option<vdf::steam_input::Menu> {
+    layout_ui().menus.values().next().cloned()
+}
+
+/// The system commands pressed since the last call.
+pub fn take_layout_commands() -> Vec<vdf::steam_input::System> {
+    std::mem::take(&mut layout_ui().commands)
+}
+
+/// Returns whether the app has something new to look at.
+#[cfg(target_os = "linux")]
+fn publish_layout_ui(pad: u32, menu: Option<vdf::steam_input::Menu>, commands: Vec<vdf::steam_input::System>) -> bool {
+    let mut ui = layout_ui();
+    let changed = !commands.is_empty() || ui.menus.get(&pad) != menu.as_ref();
+    ui.commands.extend(commands);
+    // Nothing takes them while no app is showing a game.
+    let excess = ui.commands.len().saturating_sub(8);
+    ui.commands.drain(..excess);
+    match menu {
+        Some(menu) => ui.menus.insert(pad, menu),
+        None => ui.menus.remove(&pad),
+    };
+    changed
+}
+
 static GAME_INPUT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// While the in-game overlay is open, the controllers Water translates do
@@ -820,6 +948,7 @@ fn emit_launcher_frame(last: &mut Option<LauncherPadFrame>, frame: LauncherPadFr
 
 fn publish_summary(next: ConnectedPadSummary) {
     *summary_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;
+    SUMMARY_READ.store(true, std::sync::atomic::Ordering::Release);
 }
 
 pub fn connected_summary() -> ConnectedPadSummary {
@@ -832,6 +961,81 @@ pub fn subscribe_launcher_pads() -> std::sync::mpsc::Receiver<LauncherPadFrame> 
     *launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     platform::ensure_ui_reader();
     rx
+}
+
+/// The connected controllers, waiting for the first scan if nothing has read them yet.
+pub(crate) fn ready_summary() -> ConnectedPadSummary {
+    UI_LAST_POLL_MS.store(shm::now_ms(), std::sync::atomic::Ordering::Relaxed);
+    platform::ensure_ui_reader();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+    while !SUMMARY_READ.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    connected_summary()
+}
+
+/// Models that are behind a virtual pad right now, by USB id. Games have to
+/// leave these alone, or they'd see every press twice.
+pub(crate) fn translated_vid_pids() -> Vec<(u16, u16)> {
+    let summary = connected_summary();
+    let mut ids = summary.non_xbox_vid_pids;
+    if cfg!(target_os = "linux") && vpad_include_xbox() {
+        for id in summary.pads.iter().map(|p| (p.vendor, p.product)).filter(|id| *id != (0, 0)) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// The SDL switches that keep a game from reading a controller as well as the
+/// virtual pad made of it. SDL and Proton both go by them. `inherited` is the
+/// environment the game would get anyway.
+pub(crate) fn hidden_pad_env(inherited: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let every_pad = cfg!(target_os = "linux") && vpad_include_xbox();
+    let all_families = settings().families.bitmask() == shm::FAMILY_ALL;
+    hide_env(&connected_summary(), &translated_vid_pids(), every_pad, all_families, inherited)
+}
+
+fn hide_env(
+    summary: &ConnectedPadSummary, translated: &[(u16, u16)], every_pad: bool, all_families: bool,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    const IGNORE: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
+    const EXCEPT: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT";
+    let id = |(vendor, product): &(u16, u16)| format!("0x{vendor:04X}/0x{product:04X}");
+    // A real Xbox 360 pad has the virtual pad's usual id, so that one takes Steam's.
+    let steam_virtual =
+        every_pad && summary.pads.iter().any(|p| (p.vendor, p.product) == crate::vpad::XBOX_360);
+    let mut env = Vec::new();
+    if every_pad && all_families && inherited(EXCEPT).is_none() {
+        // Naming what to keep also covers controllers switched on after the game.
+        let ours = if steam_virtual { crate::vpad::STEAM_VIRTUAL } else { crate::vpad::XBOX_360 };
+        let mut keep = vec![id(&ours)];
+        for other in summary.other_joysticks.iter().filter(|o| **o != (0, 0) && !translated.contains(o)) {
+            if !keep.contains(&id(other)) {
+                keep.push(id(other));
+            }
+        }
+        env.push((EXCEPT, keep.join(",")));
+    } else {
+        let mut entries: Vec<String> = inherited(IGNORE)
+            .map(|s| s.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        for item in translated.iter().map(id) {
+            if !entries.iter().any(|e| e.eq_ignore_ascii_case(&item)) {
+                entries.push(item);
+            }
+        }
+        if !entries.is_empty() {
+            env.push((IGNORE, entries.join(",")));
+        }
+    }
+    if steam_virtual {
+        env.push(("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1".to_string()));
+    }
+    env
 }
 
 fn vpad_active() -> bool {
@@ -1009,9 +1213,8 @@ pub fn stop() {}
 
 
 mod platform {
-    use super::shm::State;
     use super::{
-        ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
+        HOST_PADS, HostPad, PadId, PadCalibration, TouchpadFinger, ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
         LauncherPadFrame, LauncherPadSample, LiveInput, build_live_input, emit_launcher_frame, has_launcher_subscriber,
         publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, snapshot_lock, ui_active, vpad_active,
         vpad_include_xbox,
@@ -1022,9 +1225,11 @@ mod platform {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+    use crate::vkbm::VirtualKeyboardMouse;
+    use vdf::steam_input::{Engine, Layout, PadInput, Preferences, Touch};
 
     static RUNNING: Mutex<bool> = Mutex::new(false);
 
@@ -1051,8 +1256,97 @@ mod platform {
         mapping: Option<String>,
         has_gyro: bool,
         vpad: Option<crate::vpad::VirtualXboxPad>,
+        translation: Option<Translation>,
+    }
+
+    /// The layout a controller runs, and what it needs besides the virtual pad.
+    struct Translation {
+        /// The controller's SDL id.
+        pad: u32,
+        /// The [`HOST_PADS`] revision this was made from.
+        revision: u64,
+        host: HostPad,
+        engine: Engine,
+        started: Instant,
+        keyboard: Option<VirtualKeyboardMouse>,
         /// The game is getting nothing from this pad.
         muted: bool,
+        /// A layout command switched rumble off.
+        quiet: bool,
+        /// A colour a layout command asked the controller's light for.
+        light: Option<[u8; 3]>,
+    }
+
+    impl Translation {
+        fn new(pad: u32, revision: u64, host: HostPad) -> Self {
+            let layout = host.layout.clone().unwrap_or_else(|| Arc::new(Layout::gamepad()));
+            let chords = host.chords.clone();
+            let keys = layout.uses_keyboard_or_mouse() || chords.as_ref().is_some_and(|c| c.uses_keyboard_or_mouse());
+            let points = layout.uses_pointer_position() || chords.as_ref().is_some_and(|c| c.uses_pointer_position());
+            let keyboard = keys.then(|| VirtualKeyboardMouse::create(points)).and_then(|made| {
+                made.inspect_err(|e| tracing::warn!("controllers: no virtual keyboard and mouse for this layout: {e}")).ok()
+            });
+            let mut engine = Engine::new(layout);
+            engine.set_chords(chords);
+            Self { pad, revision, host, engine, started: Instant::now(), keyboard, muted: false, quiet: false, light: None }
+        }
+
+        fn preferences(&self, cal: &PadCalibration) -> Preferences {
+            if self.host.raw {
+                return Preferences { left_deadzone: 0.0, right_deadzone: 0.0, trigger_threshold: 0.0 };
+            }
+            let steam = self.host.calibration;
+            Preferences {
+                left_deadzone: steam.left_deadzone.unwrap_or(cal.left_deadzone),
+                right_deadzone: steam.right_deadzone.unwrap_or(cal.right_deadzone),
+                trigger_threshold: cal.trigger_threshold,
+            }
+        }
+
+        fn step(&mut self, pad: &PadInput, cal: &PadCalibration) -> crate::vpad::VirtualPadState {
+            let mut out = self.engine.step(pad, &self.preferences(cal), self.started.elapsed());
+            // After the overlay closes, the button that closed it has to be
+            // let go before the game hears anything.
+            self.muted = super::GAME_INPUT_HELD.load(Ordering::Relaxed) || (self.muted && pad.buttons & !super::shm::GUIDE != 0);
+            if self.muted {
+                out = vdf::steam_input::PadOutput { commands: out.commands, ..Default::default() };
+            }
+            self.light = out.led.or(self.light);
+            out.commands.retain(|command| {
+                let rumble = *command == vdf::steam_input::System::ToggleRumble;
+                self.quiet ^= rumble;
+                !rumble
+            });
+            if super::publish_layout_ui(self.pad, out.menu.take(), std::mem::take(&mut out.commands)) {
+                crate::ingame::wake();
+            }
+            if let Some(keyboard) = &mut self.keyboard
+                && let Err(e) = keyboard.update(&out)
+            {
+                tracing::warn!("controllers: virtual keyboard and mouse failed: {e}");
+                self.keyboard = None;
+            }
+            let axis = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let trigger = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            crate::vpad::VirtualPadState {
+                // Layouts can't bind the guide button, so it always gets through.
+                buttons: out.buttons | pad.buttons & super::shm::GUIDE,
+                lx: axis(out.left[0]),
+                ly: axis(out.left[1]),
+                rx: axis(out.right[0]),
+                ry: axis(out.right[1]),
+                lt: trigger(out.triggers[0]),
+                rt: trigger(out.triggers[1]),
+            }
+        }
+    }
+
+    impl Drop for Translation {
+        fn drop(&mut self) {
+            if super::publish_layout_ui(self.pad, None, Vec::new()) {
+                crate::ingame::wake();
+            }
+        }
     }
 
     fn read_loop() {
@@ -1165,6 +1459,8 @@ mod platform {
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
         let mut last_launcher: Option<LauncherPadFrame> = None;
         let mut scanned: Option<Instant> = None;
+        let mut others: Vec<(u16, u16)> = Vec::new();
+        let mut ticked = Instant::now();
         let init_flags = sdl_dyn::INIT_GAMEPAD | sdl_dyn::INIT_HAPTIC;
         loop {
             if !reader_needed() {
@@ -1218,6 +1514,7 @@ mod platform {
                     Vec::new()
                 };
                 sdl_dyn::log_unmapped_joysticks(sdl, &list, &mut seen_unmapped);
+                others = sdl_dyn::other_joysticks(sdl, &list);
                 for id in list {
                     if pads.iter().any(|o| o.id == id) {
                         continue;
@@ -1247,7 +1544,7 @@ mod platform {
                         vendor,
                         product
                     );
-                    pads.push(SdlPad { id, gp, name, family, vendor, product, mapping, has_gyro, vpad: None, muted: false });
+                    pads.push(SdlPad { id, gp, name, family, vendor, product, mapping, has_gyro, vpad: None, translation: None });
                 }
             }
             let cfg = settings();
@@ -1255,9 +1552,21 @@ mod platform {
             let rumble_target = rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take();
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
+            // A game waits on this loop when it sets up rumble on a virtual pad.
+            if virtual_on && ticked.elapsed() > Duration::from_secs(1) {
+                tracing::warn!("controllers: input stalled for {:.1} s", ticked.elapsed().as_secs_f32());
+            }
+            ticked = Instant::now();
+            // Games are told to ignore a hidden pad by its id, which must not be the virtual one's.
+            let virtual_id = if virtual_include_xbox && pads.iter().any(|p| (p.vendor, p.product) == crate::vpad::XBOX_360) {
+                crate::vpad::STEAM_VIRTUAL
+            } else {
+                crate::vpad::XBOX_360
+            };
+            let host_revision = HOST_PADS.lock().unwrap_or_else(|e| e.into_inner()).revision;
             let mut ui_list = Vec::with_capacity(pads.len());
             let mut launcher_pads = Vec::with_capacity(pads.len());
-            let mut summary = ConnectedPadSummary { sdl_active: true, ..Default::default() };
+            let mut summary = ConnectedPadSummary { sdl_active: true, other_joysticks: others.clone(), ..Default::default() };
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
             pads.retain_mut(|o| {
@@ -1301,7 +1610,11 @@ mod platform {
                         summary.sdl_mappings.push(m.clone());
                     }
                 }
+                let pad_id = PadId { vendor: o.vendor, product: o.product, family: o.family };
                 if cfg.families.is_enabled(o.family) {
+                    if !summary.pads.contains(&pad_id) {
+                        summary.pads.push(pad_id);
+                    }
                     if o.family == ControllerFamily::Xbox {
                         summary.xbox_enabled += 1;
                     } else {
@@ -1322,7 +1635,7 @@ mod platform {
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 if want_vpad {
                     if o.vpad.is_none() {
-                        match crate::vpad::VirtualXboxPad::create(&o.name) {
+                        match crate::vpad::VirtualXboxPad::create(&o.name, virtual_id) {
                             Ok(vp) => {
                                 tracing::info!("controllers: created {} virtual Xbox pad for {}", crate::vpad::backend_name(), o.name);
                                 o.vpad = Some(vp);
@@ -1331,35 +1644,31 @@ mod platform {
                         }
                     }
                     if let Some(vp) = o.vpad.as_mut() {
-                        let raw_state = State {
-                            buttons,
-                            lx: sticks[0],
-                            ly: sticks[1],
-                            rx: sticks[2],
-                            ry: sticks[3],
-                            lt: sdl_dyn::trigger_u8(triggers[0]),
-                            rt: sdl_dyn::trigger_u8(triggers[1]),
-                            family: o.family.slot_family(),
-                            ..Default::default()
-                        };
-                        let mut calibrated = cal.apply_to_state(raw_state);
-                        // After the overlay closes, the button that closed it
-                        // has to be let go before the game hears anything.
-                        o.muted = super::GAME_INPUT_HELD.load(Ordering::Relaxed) || (o.muted && buttons & !super::shm::GUIDE != 0);
-                        if o.muted {
-                            calibrated = State { buttons: calibrated.buttons & super::shm::GUIDE, ..Default::default() };
+                        if o.translation.as_ref().is_none_or(|t| t.revision != host_revision) {
+                            let host = HOST_PADS.lock().unwrap_or_else(|e| e.into_inner()).pads.as_ref()
+                                .and_then(|pads| pads.get(&pad_id).cloned()).unwrap_or_default();
+                            o.translation = None; // Its keyboard goes before the next one comes.
+                            o.translation = Some(Translation::new(o.id, host_revision, host));
                         }
-                        let _ = vp.update(crate::vpad::VirtualPadState {
-                            buttons: calibrated.buttons,
-                            lx: calibrated.lx,
-                            ly: calibrated.ly,
-                            rx: calibrated.rx,
-                            ry: calibrated.ry,
-                            lt: calibrated.lt,
-                            rt: calibrated.rt,
-                        });
+                        let translation = o.translation.as_mut().expect("made above");
+                        let input = PadInput {
+                            buttons: if translation.host.calibration.nintendo_layout.unwrap_or(cal.nintendo_layout) { super::shm::swap_nintendo_buttons(buttons) } else { buttons },
+                            paddles: paddles.iter().enumerate().fold(0, |bits, (i, down)| bits | u8::from(*down) << i),
+                            capture: misc,
+                            left: [lx_f, ly_f],
+                            right: [rx_f, ry_f],
+                            triggers: [lt_f, rt_f],
+                            gyro: motion.filter(|_| cal.gyro_enabled).map(|(_, gyro)| gyro.map(|v| v * cal.gyro_sensitivity)),
+                            touch: touchpads.map(|TouchpadFinger { down, click, x, y }| Touch { down, click, x, y }),
+                            two_trackpads: sdl_dyn::touchpad_count(sdl, o.gp) > 1,
+                        };
+                        let _ = vp.update(translation.step(&input, &cal));
+                        if let Some(colour) = translation.light.take() {
+                            sdl_dyn::set_light(sdl, o.gp, colour);
+                        }
+                        let rumble_enabled = !translation.quiet && translation.host.calibration.rumble.unwrap_or(cal.rumble_enabled);
                         if let Some((low, high)) = vp.poll_rumble() {
-                            if cal.rumble_enabled {
+                            if rumble_enabled {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
                                 let ok = unsafe { (sdl.rumble)(o.gp, low, high, ms) };
                                 if !ok && (low != 0 || high != 0) {
@@ -1371,6 +1680,7 @@ mod platform {
                     }
                 } else if o.vpad.is_some() {
                     o.vpad = None;
+                    o.translation = None;
                 }
 
                 if ui_active() {
@@ -2010,6 +2320,38 @@ mod tests {
         assert_eq!(ControllerFamily::classify(0, 0x1234, "Generic USB Gamepad"), ControllerFamily::Generic);
     }
 
+    /// A controller switched on after the game has to be hidden from it too.
+    #[test]
+    fn games_only_see_the_virtual_pad() {
+        const EXCEPT: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT";
+        const IGNORE: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
+        let none = |_: &str| None;
+        let pad = |vendor, product| PadId { vendor, product, family: ControllerFamily::Xbox };
+        // Nothing connected yet, then a wheel that has to stay visible.
+        let mut summary = ConnectedPadSummary::default();
+        assert_eq!(hide_env(&summary, &[], true, true, none), [(EXCEPT, "0x045E/0x028E".to_string())]);
+        summary.pads = vec![pad(0x2dc8, 0x310a)];
+        summary.other_joysticks = vec![(0x046d, 0xc24f), (0x2dc8, 0x310a), (0, 0)];
+        assert_eq!(
+            hide_env(&summary, &[(0x2dc8, 0x310a)], true, true, none),
+            [(EXCEPT, "0x045E/0x028E,0x046D/0xC24F".to_string())]
+        );
+        // A real 360 pad shares the usual id, so the virtual one is Steam's.
+        summary = ConnectedPadSummary { pads: vec![pad(0x045e, 0x028e)], ..Default::default() };
+        assert_eq!(
+            hide_env(&summary, &[(0x045e, 0x028e)], true, true, none),
+            [(EXCEPT, "0x28DE/0x11FF".to_string()), ("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1".to_string())]
+        );
+        // Only some pads are translated, so only those are hidden.
+        let summary = ConnectedPadSummary::default();
+        let had = |key: &str| (key == IGNORE).then(|| "0x1111/0x2222".to_string());
+        assert_eq!(
+            hide_env(&summary, &[(0x054c, 0x0ce6)], false, true, had),
+            [(IGNORE, "0x1111/0x2222,0x054C/0x0CE6".to_string())]
+        );
+        assert_eq!(hide_env(&summary, &[], true, false, none), []);
+    }
+
     #[test]
     fn resolve_steam_input_honors_override_and_global_toggles() {
         let all = FamilyToggles::default();
@@ -2064,14 +2406,18 @@ mod tests {
                 rumble_enabled: false,
                 nintendo_layout: true,
             },
+            steam_import: false,
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: ControllerSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+        // Settings from before the import existed follow Steam.
+        assert!(serde_json::from_str::<ControllerSettings>("{}").unwrap().steam_import);
 
         set_settings(ControllerSettings {
             families: s.families,
             calibration: PadCalibration { left_deadzone: 0.99, gyro_sensitivity: 9.0, ..s.calibration },
+            ..s
         });
         let stored = settings();
         assert_eq!(stored.calibration.left_deadzone, 0.50);

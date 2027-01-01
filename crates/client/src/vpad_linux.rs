@@ -28,7 +28,7 @@ const BUTTONS: [(u16, u16); 11] = [
 ];
 const AXES: [u16; 8] = [0, 1, 3, 4, 2, 5, 16, 17];
 
-fn open() -> io::Result<File> {
+pub(crate) fn open() -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -39,7 +39,7 @@ pub fn is_available() -> bool {
     open().is_ok()
 }
 
-fn checked(rc: libc::c_int) -> io::Result<()> {
+pub(crate) fn checked(rc: libc::c_int) -> io::Result<()> {
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -68,10 +68,11 @@ pub struct VirtualXboxPad {
 }
 
 impl VirtualXboxPad {
-    pub fn create(slot_label: &str) -> Result<Self, String> {
-        Self::open_device(slot_label).map_err(|e| format!("create uinput Xbox pad: {e}"))
+    /// `id` is the USB vendor and product the pad poses as.
+    pub fn create(slot_label: &str, id: (u16, u16)) -> Result<Self, String> {
+        Self::open_device(slot_label, id).map_err(|e| format!("create uinput Xbox pad: {e}"))
     }
-    fn open_device(slot_label: &str) -> io::Result<Self> {
+    fn open_device(slot_label: &str, (vendor, product): (u16, u16)) -> io::Result<Self> {
         let file = open()?;
         let fd = file.as_raw_fd();
         // Readers can exclude Water outputs without excluding real Microsoft pads.
@@ -90,8 +91,8 @@ impl VirtualXboxPad {
         let mut dev: uinput_user_dev = unsafe { std::mem::zeroed() };
         dev.id = libc::input_id {
             bustype: 3,
-            vendor: 0x045e,
-            product: 0x028e,
+            vendor,
+            product,
             version: 0x0110,
         };
         for (dst, src) in dev.name.iter_mut().zip(b"Microsoft X-Box 360 pad") {
@@ -208,7 +209,7 @@ impl VirtualXboxPad {
     }
 }
 
-fn write_records<T>(file: &File, records: &[T]) -> io::Result<()> {
+pub(crate) fn write_records<T>(file: &File, records: &[T]) -> io::Result<()> {
     let bytes = std::mem::size_of_val(records);
     let rc = unsafe { libc::write(file.as_raw_fd(), records.as_ptr().cast(), bytes) };
     if rc < 0 {

@@ -11,11 +11,11 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use crate::input::{ActivatorBinding, PressState, activators};
 use crate::legacy::{self, Sample};
 use crate::pads_shm::{self, GUIDE, MappedShm, Shared, State};
 use std::collections::VecDeque;
 use vdf::controller::{Control, LayoutDocument, LegacyMap, Output};
+use vdf::steam_input::{PressState, Presses};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -609,7 +609,7 @@ static KEYSTROKES: LazyLock<Mutex<KeystrokeTracker>> = LazyLock::new(|| Mutex::n
 
 struct TimedButtons {
     control: Control,
-    bindings: Vec<ActivatorBinding<u16>>,
+    presses: Presses<u16>,
     slots: [PressState; 4],
 }
 
@@ -628,16 +628,16 @@ impl LegacyState {
         let (mut map, inputs) = doc.legacy_map_with_inputs();
         let mut timed = Vec::new();
         for (control, input) in inputs {
-            let bindings = activators(input, |output| match output {
+            let presses = Presses::of(input, |output| match output {
                 Output::Pad(target) if target.button() != 0 => Some(target.button()),
                 _ => None,
             });
-            if bindings.iter().any(ActivatorBinding::timed) {
+            if presses.timed() {
                 // Keep the source in the map so remap still clears its raw bit.
                 if let Some(outputs) = map.0.get_mut(&control) {
                     outputs.retain(|o| !matches!(o, Output::Pad(target) if target.button() != 0));
                 }
-                timed.push(TimedButtons { control, bindings, slots: [PressState::default(); 4] });
+                timed.push(TimedButtons { control, presses, slots: Default::default() });
             }
         }
         Self { map, timed, ..Self::default() }
@@ -646,13 +646,8 @@ impl LegacyState {
     pub(crate) fn remap(&mut self, slot: usize, sample: Sample, now: Instant) -> Pad {
         let mut mapped = legacy::remap(sample, &self.map);
         for input in &mut self.timed {
-            let state = &mut input.slots[slot];
-            *state = state.update(sample.pressed(input.control), now);
-            for binding in &input.bindings {
-                for button in state.active(binding) {
-                    mapped.buttons |= button;
-                }
-            }
+            let down = sample.pressed(input.control);
+            input.presses.step(&mut input.slots[slot], down, now, |button| mapped.buttons |= button);
         }
         mapped
     }

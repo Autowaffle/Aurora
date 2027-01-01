@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 pub use vdf::controller::{Control, LayoutDocument, Output, key_name as controller_key_name};
 use vdf::controller::MAX_BYTES;
+use crate::pads::PadId;
+use crate::steam_controls::{self, SteamLayout};
 
 mod storage;
 pub(crate) mod community;
@@ -378,7 +380,7 @@ fn player_workshop_choices(steam_root: &Path, account: u32, app_id: AppId, xbox_
 
 /// A configuration from the Workshop (they belong to Steam's controller
 /// configs app, 241100, not to the game).
-async fn workshop_file(conn: &Connection, _app_id: AppId, id: u64) -> Option<String> {
+pub(crate) async fn workshop_file(conn: &Connection, _app_id: AppId, id: u64) -> Option<String> {
     community::download_text(conn, id, None).await.ok()
 }
 
@@ -410,6 +412,21 @@ pub(crate) struct ResolvedLayout {
 }
 
 impl ResolvedLayout {
+    #[cfg(test)]
+    pub(crate) fn sample(text: &str, source: &str) -> Self {
+        Self { text: text.into(), source: source.into(), ..Self::default() }
+    }
+
+    /// The player's own pick, rather than something the game or its developer supplies.
+    pub(crate) fn from_player(&self) -> bool {
+        self.source.starts_with("User ")
+    }
+
+    /// Whether the game has to ask for its own actions, instead of reading a gamepad.
+    pub(crate) fn has_native_actions(&self) -> bool {
+        LayoutDocument::parse(&self.text).is_ok_and(|doc| !doc.native_actions().is_empty())
+    }
+
     fn file(text: String, path: PathBuf, label: &str) -> Self {
         let source = format!("{label} ({})", path.display());
         Self { text, source, path: Some(path), workshop_id: None }
@@ -451,6 +468,8 @@ fn explicit_local(choice: &BindingChoice, steam_root: &Path, account: u32, app_i
 pub(crate) async fn resolve_layout(
     conn: Option<&Connection>, app_id: AppId, account: u32, steam_root: &Path, install_dir: &Path,
     choice: &BindingChoice, officials: Option<&[(usize, u64, String)]>,
+    // What Steam calls the game, and the controller to look up in Steam's own selections.
+    steam: Option<(&str, PadId)>,
 ) -> ResolvedLayout {
     if let Some(resolved) = explicit_local(choice, steam_root, account, app_id) {
         return resolved;
@@ -461,6 +480,22 @@ pub(crate) async fn resolve_layout(
         return ResolvedLayout { text, source: format!("Workshop #{id}"), workshop_id: Some(*id), path: None };
     }
     if !steam_root.as_os_str().is_empty() {
+        let selected = steam.and_then(|(game, pad)| steam_controls::selected_layout(steam_root, account, game, pad));
+        match (selected, conn) {
+            (Some(SteamLayout::File(path)), _) => {
+                if let Ok(text) = storage::read_file(&path)
+                    && is_mappings(&text)
+                {
+                    return ResolvedLayout::file(text, path, "User configuration");
+                }
+            }
+            (Some(SteamLayout::Workshop(id)), Some(conn)) => {
+                if let Some(text) = workshop_file(conn, app_id, id).await {
+                    return ResolvedLayout { text, source: format!("User Workshop #{id}"), workshop_id: Some(id), path: None };
+                }
+            }
+            _ => {}
+        }
         if let Some((text, path)) = player_config(steam_root, account, app_id) {
             return ResolvedLayout::file(text, path, "User configuration");
         }
@@ -707,7 +742,9 @@ pub fn inspect_local(steam_root: &Path, account: u32, app_id: AppId, install_dir
     let mut report = InputConfigReport { app_id, active_choice, available, config_dir: cfg_dir, ..Default::default() };
     // With no connection every branch completes immediately.
     use futures_util::FutureExt;
-    let resolved = resolve_layout(None, app_id, account, steam_root, install_dir, &report.active_choice, None)
+    let name = app_id.to_string();
+    let steam = steam_controls::first_pad().map(|pad| (name.as_str(), pad));
+    let resolved = resolve_layout(None, app_id, account, steam_root, install_dir, &report.active_choice, None, steam)
         .now_or_never().expect("local resolution has no asynchronous operations");
     populate(&mut report, resolved);
     report
@@ -814,7 +851,9 @@ pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Pat
         }
     }
 
-    let resolved = resolve_layout(Some(conn), app_id, account, steam_root, install_dir, &report.active_choice, Some(&officials)).await;
+    let name = app_id.to_string();
+    let steam = steam_controls::first_pad().map(|pad| (name.as_str(), pad));
+    let resolved = resolve_layout(Some(conn), app_id, account, steam_root, install_dir, &report.active_choice, Some(&officials), steam).await;
     populate(&mut report, resolved);
     report
 }

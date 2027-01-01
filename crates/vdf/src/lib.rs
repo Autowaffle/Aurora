@@ -356,3 +356,4 @@ mod tests {
 }
 
 pub mod controller;
+pub mod steam_input;

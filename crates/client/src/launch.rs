@@ -77,6 +77,9 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
 /// (non-Xbox enabled pad connected, custom layout chosen, or per-game Enable).
 pub(crate) fn needs_water_input_route(app_id: AppId, controller: u8) -> bool {
     let eff = crate::pads::effective_controller_override(app_id, controller);
+    if crate::steam_controls::effective_mode(app_id, app_id, controller) == 2 {
+        return false;
+    }
     let families = crate::pads::settings().families;
     let has_custom = crate::input_config::app_binding(app_id) != crate::input_config::BindingChoice::Auto;
     let summary = crate::pads::connected_summary();
@@ -417,10 +420,13 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
     model::safe_connect_tokens(connect).map_err(|why| format!("refusing launch: {why}"))
 }
 
-pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>) -> Result<Child, String> {
+pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>, ignore_physical_pads: bool) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::parse(&args.user);
     let mut cmd = finish(app, install_dir, &opts, command(app, install_dir, &opts, &connect)?);
+    if ignore_physical_pads {
+        apply_sdl_controller_env(&mut cmd, true);
+    }
     #[cfg(target_os = "linux")]
     apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
     #[cfg(not(target_os = "linux"))]
@@ -451,9 +457,9 @@ pub(crate) fn steam_input_env_vars(
 }
 
 /// Pass Water's SDL3 controller mappings (`SDL_GAMECONTROLLERCONFIG`) and,
-/// when an external OS virtual Xbox 360 pad is translating non-Xbox controllers,
-/// suppress raw physical non-Xbox VID:PIDs in SDL games (`SDL_GAMECONTROLLER_IGNORE_DEVICES`)
-/// to prevent double input without any DLL injection.
+/// when an external OS virtual Xbox 360 pad is translating controllers, hide
+/// the physical ones from the game to prevent double input without any DLL
+/// injection (see [`crate::pads::hidden_pad_env`]).
 fn apply_sdl_controller_env(cmd: &mut Command, ignore_translated_physical: bool) {
     let summary = crate::pads::connected_summary();
     if !summary.sdl_mappings.is_empty() {
@@ -468,19 +474,11 @@ fn apply_sdl_controller_env(cmd: &mut Command, ignore_translated_physical: bool)
         }
         cmd.env("SDL_GAMECONTROLLERCONFIG", lines.join("\n"));
     }
-    if ignore_translated_physical && !summary.non_xbox_vid_pids.is_empty() {
-        let mut entries: Vec<String> = std::env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES")
-            .ok()
-            .map(|s| s.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
-            .unwrap_or_default();
-        for (vid, pid) in &summary.non_xbox_vid_pids {
-            let item = format!("0x{vid:04X}/0x{pid:04X}");
-            if !entries.iter().any(|e| e.eq_ignore_ascii_case(&item)) {
-                entries.push(item);
-            }
-        }
-        if !entries.is_empty() {
-            cmd.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", entries.join(","));
+    if ignore_translated_physical {
+        let hidden = crate::pads::hidden_pad_env(|key| std::env::var(key).ok());
+        for (key, value) in hidden {
+            tracing::info!("controllers: the game gets {key}={value}");
+            cmd.env(key, value);
         }
     }
 }
@@ -508,8 +506,9 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
         cmd.env("WATER_DISABLE_OVERLAY", "1");
     }
     apply_hotkey_env(&mut cmd);
-    let ctrl_override = crate::pads::effective_controller_override(app.app_id, args.controller);
-    let ctrl_settings = crate::pads::settings();
+    let ctrl_override = crate::steam_controls::effective_mode(app.app_id, app.app_id, args.controller);
+    let mut ctrl_settings = crate::pads::settings();
+    ctrl_settings.calibration = crate::steam_controls::with_steam_calibration(ctrl_settings.calibration);
     for (k, v) in steam_input_env_vars(ctrl_override, &ctrl_settings, pads) {
         cmd.env(k, v);
     }
@@ -548,6 +547,49 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// Linux: Windows programs run with Proton (`proton`, the player's choice for
 /// this game, then the global choice, then Steam’s default). Other programs run directly.
 pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, proton: Option<&str>) -> Result<Child, String> {
+    spawn_non_steam_with(exe, args, steam_app_id, proton, false)
+}
+
+/// Start a non-Steam game with its controllers translated like Steam does for
+/// a shortcut. `id` is Water's id for the game and `name` its name.
+pub fn spawn_non_steam_game(id: AppId, name: &str, exe: &str, args: &str, steam_app_id: Option<u32>, proton: Option<&str>) -> Result<NonSteamGame, String> {
+    let controllers = if cfg!(target_os = "linux") {
+        crate::steam_controls::reload();
+        let game = crate::steam_controls::Game {
+            app_id: id,
+            steam_app_id: steam_app_id.unwrap_or(0),
+            steam_name: crate::steam_controls::shortcut_name(steam_app_id).unwrap_or_else(|| name.to_string()),
+            install_dir: PathBuf::new(),
+            launch_mode: 0,
+            native_actions: false,
+        };
+        crate::steam_controls::begin(game, None, |_| {})
+    } else {
+        None
+    };
+    let child = spawn_non_steam_with(exe, args, steam_app_id, proton, controllers.is_some())?;
+    Ok(NonSteamGame { child, _controllers: controllers })
+}
+
+/// A running non-Steam game. Its controllers go back to normal when dropped.
+pub struct NonSteamGame {
+    child: Child,
+    _controllers: Option<crate::steam_controls::ControllerSession>,
+}
+
+impl NonSteamGame {
+    /// Until the game and everything it started has ended.
+    pub fn wait(mut self) {
+        let group = self.child.id();
+        let _ = self.child.wait();
+        // Launchers start the game and leave.
+        while self._controllers.is_some() && group_alive(group) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+fn spawn_non_steam_with(exe: &str, args: &str, steam_app_id: Option<u32>, proton: Option<&str>, ignore_physical_pads: bool) -> Result<Child, String> {
     let exe = PathBuf::from(exe.trim().trim_matches('"'));
     if !exe.exists() {
         return Err(format!("{} doesn't exist", exe.display()));
@@ -556,7 +598,11 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, proton:
     let opts = UserOptions::parse(args);
     let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id, proton)?;
     cmd.current_dir(&dir);
-    opts.wrap(cmd).spawn().map_err(|e| format!("couldn't start {}: {e}", exe.display()))
+    let mut cmd = opts.wrap(cmd);
+    if ignore_physical_pads {
+        apply_sdl_controller_env(&mut cmd, true);
+    }
+    cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", exe.display()))
 }
 
 /// Whether a non-Steam game runs with Proton: a Windows program, on Linux.
@@ -2899,7 +2945,7 @@ mod tests {
             "+exec autoexec.cfg".into(),
         ] {
             let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), controller: 0 };
-            assert!(spawn(&test_app, &dir, &args, None).is_err(), "spawn must fail closed for {payload}");
+            assert!(spawn(&test_app, &dir, &args, None, false).is_err(), "spawn must fail closed for {payload}");
             assert!(spawn_with_steamclient(&test_app, &dir, &args, "127.0.0.1:1:tok", "acct", None, None, false).is_err());
             assert!(run_through_steam(480, &args, 1, false, || {}).unwrap_err().contains("refusing launch"));
             assert!(run_through_host(&test_app, &dir, &args, "acct", "tok", 1, None, false, || {}).unwrap_err().contains("refusing launch"));
@@ -2913,7 +2959,7 @@ mod tests {
             connect: "+connect 127.0.0.1:27015 +password pass123".into(),
             controller: 0,
         };
-        let mut child = spawn(&test_app, &dir, &ok_args, None).unwrap();
+        let mut child = spawn(&test_app, &dir, &ok_args, None, false).unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "ok|1|-novid +connect 127.0.0.1:27015 +password pass123");
         let _ = std::fs::remove_dir_all(&dir);
