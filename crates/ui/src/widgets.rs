@@ -1490,7 +1490,7 @@ pub fn progress(ui: &mut Ui, t: &Theme, value: f32, width: f32) {
     ui.painter().rect_filled(fill, CornerRadius::same(3), t.accent);
 }
 
-/// The Aurora mark, tinted with the theme's text color.
+/// The Water mark, tinted with the theme's text color.
 pub fn logo(ui: &mut Ui, t: &Theme, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     egui::Image::from_bytes(crate::brand::LOGO_URI, crate::brand::LOGO_SVG).tint(t.text).paint_at(ui, rect);
@@ -1680,7 +1680,7 @@ mod markup_tests {
     fn search_leaves_the_cursor_after_its_box() {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
-        let theme = crate::Theme::aurora();
+        let theme = crate::Theme::water();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.horizontal(|ui| {
                 for mut value in [String::new(), "portal".to_string()] {

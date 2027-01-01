@@ -1,3 +1,5 @@
+> Archived from the parent project. This document predates Water.
+
 # Linux benchmarks
 
 Aurora 1.0.0-rc4 against the official Steam client on Linux, 25 November 2026.
@@ -24,7 +26,7 @@ Aurora 1.0.0-rc4 against the official Steam client on Linux, 25 November 2026.
 
 ## Method
 
-Script: [benchmarks-linux.sh](benchmarks-linux.sh). One client at a time, never both.
+Script: [benchmarks-linux.sh](https://github.com/Autowaffle/Water/blob/aff44337c2c3564eda045cc3d9543d1128e14b4e/docs/benchmarks-linux.sh). One client at a time, never both.
 Each client ran 4 times; run 0 is a warm-up and isn't counted. Figures in the
 README are the median of runs 1–3.
 

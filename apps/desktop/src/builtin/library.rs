@@ -148,7 +148,7 @@ struct CustomGame {
     /// can reuse Steam's existing Proton prefix in `steamapps/compatdata/`.
     #[serde(default)]
     steam_app_id: Option<u32>,
-    /// Aurora's own id for it (see `custom_id`), for its Proton choice and
+    /// Water's own id for it (see `custom_id`), for its Proton choice and
     /// custom art. It never changes; 0 until given.
     id: AppId,
 }
@@ -279,7 +279,7 @@ pub type SharedLibraryLayout = Arc<Mutex<Vec<themes::Node>>>;
 
 #[derive(Default)]
 pub struct Library {
-    /// Declarative library layout tree from the active theme (empty = default Aurora library).
+    /// Declarative library layout tree from the active theme (empty = default Water library).
     layout: Option<SharedLibraryLayout>,
     /// This frame's downloads (paused?) and queue, for the right-click menu.
     downloading: HashMap<AppId, bool>,
@@ -376,7 +376,7 @@ pub struct Library {
 
 impl Extension for Library {
     fn manifest(&self) -> Manifest {
-        Manifest { id: "library", name: "Library", author: "Aurora", description: "Your games, owned and installed", core: true, ..Manifest::DEFAULT }
+        Manifest { id: "library", name: "Library", author: "Water", description: "Your games, owned and installed", core: true, ..Manifest::DEFAULT }
     }
 
     fn pages(&self) -> Vec<PageSpec> {
@@ -687,7 +687,7 @@ impl Extension for Library {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(w::text_medium(t!("Non-Steam games from Steam"), 14.0, t.text));
-                    ui.add(egui::Label::new(w::text(t!("Adds the non-Steam games you added in the official Steam client (shortcuts.vdf) to Aurora's library."), 12.5, t.text_dim)).wrap());
+                    ui.add(egui::Label::new(w::text(t!("Adds the non-Steam games you added in the official Steam client (shortcuts.vdf) to Water's library."), 12.5, t.text_dim)).wrap());
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Import"), w::Kind::Secondary, w::Size::Sm).clicked() {
@@ -701,7 +701,7 @@ impl Extension for Library {
         });
         if !cfg!(windows) {
             let before = self.through_steam;
-            super::settings::switch(ui, &t, t!("Start games through the official Steam client"), t!("Aurora uses the windowless Steam host by default. Turn this on for games that need the official Steam client."), &mut self.through_steam);
+            super::settings::switch(ui, &t, t!("Start games through the official Steam client"), t!("Water uses the windowless Steam host by default. Turn this on for games that need the official Steam client."), &mut self.through_steam);
             if self.through_steam != before {
                 client::launch_through_steam(self.through_steam);
             }
@@ -2104,7 +2104,7 @@ impl Library {
     }
 
     /// Steam's non-Steam games for this account, each with whether it's
-    /// new here (not in Aurora's list yet).
+    /// new here (not in Water's list yet).
     fn steam_shortcuts(&self, ctx: &Ctx) -> Vec<(local::shortcuts::Shortcut, bool)> {
         let root = &ctx.local.steam_root;
         if root.as_os_str().is_empty() {
@@ -2137,7 +2137,7 @@ impl Library {
         ui::widgets::modal(ui.ctx(), egui::Id::unique("import-shortcuts")).show(ui.ctx(), |ui| {
             ui.set_width(520.0);
             ui.label(w::text_bold(t!("Import from Steam"), 20.0, t.text));
-            ui.add(egui::Label::new(w::text(t!("Non-Steam games you added in the official Steam client. Ones already in Aurora are left out."), 12.5, t.text_dim)).wrap());
+            ui.add(egui::Label::new(w::text(t!("Non-Steam games you added in the official Steam client. Ones already in Water are left out."), 12.5, t.text_dim)).wrap());
             ui.add_space(8.0);
             if list.is_empty() {
                 ui.label(w::text(t!("Steam has no non-Steam games for this account."), 13.0, t.text_faint));
@@ -2526,7 +2526,7 @@ impl Library {
         props::custom_art(self.custom.get(i)?.id, "capsule")
     }
 
-    /// A non-Steam game's place in the list, from Aurora's id for it.
+    /// A non-Steam game's place in the list, from Water's id for it.
     fn custom_index(&self, id: AppId) -> Option<usize> {
         self.custom.iter().position(|g| g.id == id)
     }
@@ -2899,7 +2899,7 @@ impl Library {
                             }
                             if let Some(mode) = mode {
                                 let (mode, why) = match mode {
-                                    client::LaunchMode::Aurora => (t!("Aurora"), t!("Achievements, cloud saves and friends work through Aurora.").to_string()),
+                                    client::LaunchMode::Water => (t!("Water"), t!("Achievements, cloud saves and friends work through Water.").to_string()),
                                     client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else if cfg!(windows) { t!("Runs through Steam (anti-cheat)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
                                     client::LaunchMode::HeadlessHost { .. } => (t!("Your Steam (no window)"), t!("Starts a limited, windowless instance of your own installed Steam in the background, with no store or friends. It signs in and closes when the game does.").to_string()),
                                     client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(&reason)),
@@ -3302,7 +3302,7 @@ impl Library {
                 w::radio_value(ui, t, &mut dlg.platform, "windows".to_string(), w::text(t!("Windows (runs with Proton)"), 13.5, t.text));
                 w::radio_value(ui, t, &mut dlg.platform, "linux".to_string(), w::text(t!("Linux (native)"), 13.5, t.text));
                 if dlg.platform == "linux" {
-                    ui.label(w::text(t!("Aurora's own Steam features work in the Windows version. The Linux version gets them from your Steam install."), 12.5, t.text_dim));
+                    ui.label(w::text(t!("Water's own Steam features work in the Windows version. The Linux version gets them from your Steam install."), 12.5, t.text_dim));
                 }
             }
             ui.add_space(8.0);
@@ -3889,9 +3889,9 @@ impl Library {
             let headless = ctx.state.online()
                 && ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| matches!(client::launch_mode_cached(o, &install_dir), client::LaunchMode::HeadlessHost { .. }));
             let body = if headless {
-                t!("{name} gets its Steam features (and Steam DRM check) from your own Steam. Aurora starts a limited, windowless copy of it — no store, friends or web browser — signs in, and closes it again when you quit the game.", name = name)
+                t!("{name} gets its Steam features (and Steam DRM check) from your own Steam. Water starts a limited, windowless copy of it — no store, friends or web browser — signs in, and closes it again when you quit the game.", name = name)
             } else {
-                t!("{name} is protected by Steam DRM, so Aurora starts the official Steam client minimized in the background (no window) and closes it again when you quit the game.", name = name)
+                t!("{name} is protected by Steam DRM, so Water starts the official Steam client minimized in the background (no window) and closes it again when you quit the game.", name = name)
             };
             ui.add(egui::Label::new(w::text(body, 14.0, t.text_dim)).wrap());
             ui.add_space(10.0);
@@ -4144,8 +4144,8 @@ fn custom_id(exe: &str) -> AppId {
     exe.bytes().fold(0x811c_9dc5, |h: u32, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) | CUSTOM_ID_BIT
 }
 
-/// For each of Steam's shortcuts, whether it's missing from Aurora's list. A
-/// game whose launch options were changed in Aurora is still the same one.
+/// For each of Steam's shortcuts, whether it's missing from Water's list. A
+/// game whose launch options were changed in Water is still the same one.
 fn new_shortcuts<'a>(custom: &[CustomGame], all: impl Iterator<Item = &'a local::shortcuts::Shortcut> + Clone) -> Vec<bool> {
     let same = |c: &CustomGame, s: &local::shortcuts::Shortcut| c.exe.trim().trim_matches('"') == s.exe && c.args.trim() == s.launch_options;
     // By id only when nothing matches exactly: games added by hand share the

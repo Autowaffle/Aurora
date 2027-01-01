@@ -319,52 +319,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "aurora"
-version = "1.0.0-rc8"
-dependencies = [
- "client",
- "directories",
- "eframe",
- "egui",
- "egui_extras",
- "extensions",
- "fast_image_resize",
- "fs4",
- "global-hotkey",
- "i18n",
- "image",
- "ksni",
- "libc",
- "local",
- "model",
- "open",
- "plugins",
- "qrcode",
- "raw-window-handle",
- "reqwest",
- "rfd",
- "serde",
- "serde_json",
- "sha2",
- "store",
- "themes",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "tray-icon",
- "ui",
- "video",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "windows 0.62.2",
- "windows-sys 0.61.2",
- "winresource",
- "x11rb",
- "zbus 5.13.2",
-]
-
-[[package]]
 name = "auth"
 version = "1.0.0-rc8"
 dependencies = [
@@ -6946,6 +6900,52 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "water"
+version = "1.0.0-rc8"
+dependencies = [
+ "client",
+ "directories",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "extensions",
+ "fast_image_resize",
+ "fs4",
+ "global-hotkey",
+ "i18n",
+ "image",
+ "ksni",
+ "libc",
+ "local",
+ "model",
+ "open",
+ "plugins",
+ "qrcode",
+ "raw-window-handle",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "store",
+ "themes",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "tray-icon",
+ "ui",
+ "video",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "winresource",
+ "x11rb",
+ "zbus 5.13.2",
 ]
 
 [[package]]

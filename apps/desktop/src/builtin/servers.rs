@@ -413,7 +413,7 @@ impl Extension for Servers {
         Manifest {
             id: "servers",
             name: "Game Servers",
-            author: "Aurora",
+            author: "Water",
             description: "Browse Internet, Favorites, History, LAN, and Friends servers",
             core: true,
             ..Manifest::DEFAULT

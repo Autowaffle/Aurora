@@ -1,3 +1,5 @@
+> Archived from the parent project. This document predates Water.
+
 ## Aurora 0.1.0, the first release
 
 A native Steam client written in Rust: store, library, downloads, Steam Cloud,

@@ -1,3 +1,5 @@
+> Archived from the parent project. This document predates Water.
+
 # Steam parity
 
 How much of the official Steam desktop client Aurora covers, area by

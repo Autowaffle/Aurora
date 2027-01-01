@@ -731,7 +731,7 @@ fn build_http_client() -> reqwest::Client {
         attempt.follow()
     });
     reqwest::Client::builder()
-        .user_agent(concat!("Aurora/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Water/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .redirect(redirect)
         .dns_resolver(Arc::new(PublicDnsResolver))
@@ -756,7 +756,7 @@ fn build_trusted_https_client() -> reqwest::Client {
         attempt.follow()
     });
     reqwest::Client::builder()
-        .user_agent(concat!("Aurora/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Water/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .https_only(true)
         .redirect(redirect)

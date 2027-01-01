@@ -1,9 +1,9 @@
-//! Built-in declarative themes bundled directly in the Aurora binary.
+//! Built-in declarative themes bundled directly in the Water binary.
 //!
 //! These are sourced from `docs/examples/` at compile time so there is a single
 //! source of truth, and synced into `<config_dir>/themes/<id>/` on startup so
 //! every user — whether on a fresh install or updating from an earlier release,
-//! across all packaging formats — has Adwaita and Aurora Desktop ready to use.
+//! across all packaging formats — has Adwaita and Water Desktop ready to use.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +24,7 @@ pub struct BundledFile {
     pub bytes: &'static [u8],
 }
 
-/// A declarative theme package embedded in the Aurora binary.
+/// A declarative theme package embedded in the Water binary.
 #[derive(Debug, Clone, Copy)]
 pub struct BundledTheme {
     pub id: &'static str,
@@ -48,7 +48,7 @@ impl BundledTheme {
     }
 }
 
-/// All themes bundled with Aurora.
+/// All themes bundled with Water.
 pub const BUNDLED_THEMES: &[BundledTheme] = &[
     BundledTheme {
         id: "adwaita",
@@ -148,7 +148,7 @@ pub const BUNDLED_THEMES: &[BundledTheme] = &[
     },
 ];
 
-/// Returns `true` if `id` is one of Aurora's bundled themes.
+/// Returns `true` if `id` is one of Water's bundled themes.
 pub fn is_bundled_theme(id: &str) -> bool {
     BUNDLED_THEMES.iter().any(|t| t.id == id)
 }
@@ -469,7 +469,7 @@ mod tests {
     fn temp_dir(label: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "aurora-bundled-themes-test-{}-{}-{n}",
+            "water-bundled-themes-test-{}-{}-{n}",
             std::process::id(),
             label
         ));

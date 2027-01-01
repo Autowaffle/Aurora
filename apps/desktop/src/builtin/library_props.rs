@@ -106,7 +106,7 @@ fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
 /// Custom art the user picked for a game (capsule, hero, logo).
 /// Cached in memory per `(AppId, kind)` with a short revalidation TTL and
 /// invalidated immediately on Change/Reset to eliminate per-frame `stat()` calls
-/// while still picking up edits made from another Aurora instance.
+/// while still picking up edits made from another Water instance.
 pub fn custom_art(app: AppId, kind: &str) -> Option<String> {
     let Some(k) = custom_art_kind_id(kind) else {
         return probe_custom_art(app, kind);
@@ -225,7 +225,7 @@ pub fn steam_grid_capsule(
     scan_steam_grid_capsules(&key.0, &key.1).remove(&app)
 }
 
-/// Preferred vertical capsule URL for a game: Aurora custom art first, then
+/// Preferred vertical capsule URL for a game: Water custom art first, then
 /// Steam's local `userdata/<id>/config/grid/<appid>p.*`, then Steam CDN.
 pub fn capsule_for(
     app: AppId,
@@ -458,7 +458,7 @@ impl Library {
     }
 
     /// The game's files in Steam Cloud, each with a delete button, like
-    /// Steam's "View Steam Cloud" page but inside Aurora.
+    /// Steam's "View Steam Cloud" page but inside Water.
     #[allow(clippy::too_many_arguments)]
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, r: &model::CloudReport, install_dir: &std::path::Path, syncing: bool) {
         if r.files.is_empty() {
@@ -520,7 +520,7 @@ impl Library {
             ui.label(w::text(icons::TRASH, 28.0, t.danger));
             ui.label(w::text_bold(t!("Delete {what} from Steam Cloud?", what = what), 18.0, t.text));
             ui.add_space(4.0);
-            ui.add(egui::Label::new(w::text(t!("Your other PCs won't get it any more. The copy on this PC stays, and Aurora won't upload it again."), 13.0, t.text_dim)).wrap());
+            ui.add(egui::Label::new(w::text(t!("Your other PCs won't get it any more. The copy on this PC stays, and Water won't upload it again."), 13.0, t.text_dim)).wrap());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if w::button(ui, t, Some(icons::TRASH), t!("Delete"), w::Kind::Danger, w::Size::Md).clicked() {
@@ -659,9 +659,9 @@ impl Library {
         };
         if !langs.is_empty() {
             section(ui, t, t!("Language"), t!("Which language to download for this game."), |ui| {
-                let current = if s.language.is_empty() { t!("Same as Aurora").to_string() } else { s.language.clone() };
+                let current = if s.language.is_empty() { t!("Same as Water").to_string() } else { s.language.clone() };
                 egui::ComboBox::from_id_salt(("game-lang", app)).selected_text(current).width(240.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut s.language, String::new(), t!("Same as Aurora"));
+                    ui.selectable_value(&mut s.language, String::new(), t!("Same as Water"));
                     for l in &langs {
                         ui.selectable_value(&mut s.language, l.clone(), l);
                     }
@@ -996,7 +996,7 @@ impl Library {
             let cfg = client::controller_settings();
             let decision = client::resolve_steam_input(choice, &cfg.families);
             let status = if !decision.enabled && choice == 2 {
-                t!("Aurora Steam Input and non-Xbox controller bridging are disabled for this game.").to_string()
+                t!("Water Steam Input and non-Xbox controller bridging are disabled for this game.").to_string()
             } else if !decision.enabled {
                 t!("All controller families are currently turned off in global Controller settings.").to_string()
             } else {
@@ -1360,7 +1360,7 @@ fn reset_custom_art(app: AppId, kind: &str) {
     }
 }
 
-/// Validate and copy a user-selected custom art image into Aurora's config
+/// Validate and copy a user-selected custom art image into Water's config
 /// directory: allowlists image extension & magic bytes, refuses symlinks and
 /// files larger than 16 MiB, stages via exclusive unique temp files, serializes
 /// against concurrent Change/Reset, and preserves old art until rename succeeds.
@@ -1468,7 +1468,7 @@ mod tests {
 
     #[test]
     fn scans_steam_userdata_vertical_grid_capsules() {
-        let base = std::env::temp_dir().join(format!("aurora-grid-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("water-grid-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let grid = base.join("userdata").join("12345").join("config").join("grid");
         std::fs::create_dir_all(&grid).unwrap();

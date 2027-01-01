@@ -1,3 +1,5 @@
+> Archived from the parent project. This document predates Water.
+
 # Aurora vs Steam: benchmarks
 
 Measured on 8 November 2026 on one PC, signed in to the same account, on the

@@ -1,12 +1,12 @@
 [package]
-name = "aurora"
+name = "water"
 description = "A native Steam client written in Rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "aurora"
+name = "water"
 path = "src/main.rs"
 
 [dependencies]
