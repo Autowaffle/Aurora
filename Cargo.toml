@@ -5,7 +5,7 @@ members = ["apps/desktop", "crates/*"]
 default-members = ["apps/desktop", "crates/steamhost", "crates/vk_overlay", "crates/html_shim", "crates/html_helper"]
 
 [workspace.package]
-version = "1.0.0-rc8"
+version = "1.0.0-input-test.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
