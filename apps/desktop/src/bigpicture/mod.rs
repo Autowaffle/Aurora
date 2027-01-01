@@ -76,6 +76,8 @@ pub(crate) enum Page {
     NonSteam(usize),
     GameManage(AppId),
     Controller(AppId),
+    /// Editing a game's controller layout.
+    ControllerLayout(AppId),
     Notifications,
     #[cfg(target_os = "linux")]
     Compatibility(AppId),
@@ -310,6 +312,7 @@ impl BigPicture {
                     bp.settings.open_at(id as usize);
                     bp.stack.push(Page::Settings);
                 }
+                "layout" => bp.stack.extend([Page::Game(id), Page::ControllerLayout(id)]),
                 "store" => bp.stack.push(Page::StoreApp(id)),
                 "shots" => bp.stack.extend([Page::StoreApp(id), Page::Shots(id, 0)]),
                 "search" => {
@@ -402,6 +405,11 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.profile.on_event(event, client, my_id, actions);
+        if let client::Event::InputConfigInspected { key, report } = event
+            && let Some(edit) = &mut self.settings.layout
+        {
+            edit.on_report(*key, report);
+        }
     }
 
     pub fn navigate(&mut self, ctx: &egui::Context, page: &str, arg: Option<&str>) -> bool {
@@ -491,6 +499,12 @@ impl BigPicture {
             || (matches!(page, Page::Chat(_)) && self.chat_keys)
             || (page == Page::Tab(Tab::Library) && self.library_search_open)
             || self.profile.active_text_open(&page)
+            || self.naming_layout(&page)
+    }
+
+    /// A name in the controller layout editor is being typed.
+    fn naming_layout(&self, page: &Page) -> bool {
+        matches!(page, Page::ControllerLayout(_)) && self.settings.layout.as_ref().is_some_and(|e| e.typing_name())
     }
 
     pub(crate) fn keyboard_inset(&self, ctx: &egui::Context, screen: Rect, scale: f32) -> f32 {
@@ -510,6 +524,9 @@ impl BigPicture {
         }
         if page == Page::Tab(Tab::Library) && self.library_search_open {
             self.library_search_open = false;
+            return true;
+        }
+        if matches!(page, Page::ControllerLayout(_)) && self.settings.layout.as_mut().is_some_and(|e| e.finish_name()) {
             return true;
         }
         self.profile.close_osk(&page)
@@ -597,6 +614,23 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        if let Page::ControllerLayout(_) = self.page() {
+            // B leaves the list of targets first, then the editor.
+            if self.settings.layout.as_mut().is_some_and(|e| e.close_picker()) {
+                return;
+            }
+            if self.settings.layout.as_mut().is_some_and(|e| e.hold_back()) {
+                // To the top, where the warning and Save are.
+                let key = self.page().key();
+                self.memory.remove(&key);
+                self.scroll.retain(|k, _| !k.starts_with(&key));
+                self.focus.current = None;
+                return;
+            }
+            if let Some(edit) = self.settings.layout.take() {
+                self.settings.leave_layout(edit);
+            }
+        }
         if !self.stack.is_empty() {
             self.remember();
             self.stack.pop();
@@ -858,7 +892,8 @@ impl BigPicture {
         let chat = matches!(page, Page::Chat(_));
         let lib_typing = page == Page::Tab(Tab::Library) && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
-        let typing = (page == Page::Search || chat || lib_typing || prof_typing) && !drawer_open && !self.launch_dialog;
+        let name_typing = self.naming_layout(&page);
+        let typing = (page == Page::Search || chat || lib_typing || prof_typing || name_typing) && !drawer_open && !self.launch_dialog;
         let osk_active = self.osk_open() && !drawer_open && !self.launch_dialog;
         let mut submit = false;
 
@@ -952,8 +987,8 @@ impl BigPicture {
                     // Typing on a real keyboard with OSK closed: Enter submits cleanly.
                     Press::A if typing && from_keys && chat && !self.message.trim().is_empty() => self.send_now = true,
                     Press::A if typing && from_keys && lib_typing => self.library_search_open = false,
-                    Press::A if typing && from_keys && prof_typing => {
-                        self.profile.close_osk(&page);
+                    Press::A if typing && from_keys && (prof_typing || name_typing) => {
+                        self.close_osk();
                     }
                     Press::A if typing && from_keys && !chat && self.query.trim() != self.submitted => submit = true,
                     Press::A => press = true,
@@ -1062,7 +1097,7 @@ impl BigPicture {
         let key = format!("{}/page", self.page().key());
         let pos = self.scroll.get(&key).map(|sc| sc.pos).unwrap_or(0.0);
         let scroll_pos = match self.page() {
-            Page::Settings => self.scroll.get(&format!("{}/rows", self.page().key())).map(|sc| sc.pos).unwrap_or(0.0),
+            Page::Settings | Page::ControllerLayout(_) => self.scroll.get(&format!("{}/rows", self.page().key())).map(|sc| sc.pos).unwrap_or(0.0),
             Page::ProfileEdit => self.profile.edit.body_scroll.pos,
             _ => pos,
         };
@@ -1109,7 +1144,7 @@ impl BigPicture {
         let height = screens::draw(self, &mut content, &mut f, pos);
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
         if !drawer_open {
-            let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
+            let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ControllerLayout(_) | Page::ProfileEdit);
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
             let moved = self.focus.moved;
             let focused = self.focus.focused();
@@ -1537,7 +1572,7 @@ impl BigPicture {
         } else {
             match self.page() {
                 Page::Tab(_) => format!("{shoulders}  {}", t!("Switch tabs")),
-                Page::Settings | Page::ProfileEdit => format!("{arrows}  {}", t!("Adjust value")),
+                Page::Settings | Page::ControllerLayout(_) | Page::ProfileEdit => format!("{arrows}  {}", t!("Adjust value")),
                 _ => String::new(),
             }
         };
@@ -1655,12 +1690,13 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
         Page::Search => Some(Id::unique("bp-osk-search")),
         Page::Chat(target) => Some(Id::unique(("bp-osk-chat", target))),
         Page::Tab(Tab::Library) if bp.library_search_open => Some(Id::unique("bp-osk-lib")),
+        Page::ControllerLayout(_) if bp.naming_layout(page) => Some(Id::unique("bp-osk-layout-name")),
         _ => bp.profile.active_target_id(page),
     }
 }
 
 fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut osk::OskState, &'a mut String)> {
-    let BigPicture { osk, query, message, library_query, profile, library_search_open, .. } = bp;
+    let BigPicture { osk, query, message, library_query, profile, library_search_open, settings, .. } = bp;
     let field: &mut String = if matches!(page, Page::Chat(_)) {
         message
     } else if *page == Page::Tab(Tab::Library) && *library_search_open {
@@ -1669,6 +1705,8 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
         s
     } else if *page == Page::Search {
         query
+    } else if matches!(page, Page::ControllerLayout(_)) {
+        settings.layout.as_mut()?.name_mut()?
     } else {
         return None;
     };
@@ -1738,6 +1776,9 @@ fn apply_field_overlay_action(
             }
             Page::ProfileGames(_) => bp.profile.games_search_open = false,
             Page::ProfileEdit => bp.profile.edit.active_field = None,
+            Page::ControllerLayout(_) => {
+                bp.close_osk();
+            }
             _ => {}
         }
     }

@@ -78,6 +78,8 @@ const GUIDE: u16 = 0x0400;
 const CHANGE_PRESET_PREVIOUS: usize = 32765;
 const CHANGE_PRESET_NEXT: usize = 32766;
 
+pub mod editor;
+
 // ------------------------------------------------------------------ in and out
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -926,6 +928,7 @@ pub struct Layout {
     /// Stick directions that an override took away from the stick.
     cut: Vec<(Source, Input)>,
     unsupported: BTreeSet<String>,
+    rumble: Option<bool>,
 }
 
 /// What a controller does without a layout: itself.
@@ -1139,7 +1142,13 @@ impl Layout {
         for (control, output) in doc.overrides() {
             layout.set_override(control, &output);
         }
+        layout.rumble = editor::rumble(doc);
         layout
+    }
+
+    /// Vibration for this layout, where it says.
+    pub fn rumble(&self) -> Option<bool> {
+        self.rumble
     }
 
     fn read(m: &Obj) -> Self {
@@ -1166,7 +1175,7 @@ impl Layout {
         }).collect();
         let mut layout = Self {
             groups: Vec::new(), bindings: Vec::new(), labels: Vec::new(), start: presets.iter().position(|p| !p.layer).unwrap_or(0), presets,
-            digital_overrides: Vec::new(), analog_overrides: Vec::new(), cut: Vec::new(), unsupported: BTreeSet::new(),
+            digital_overrides: Vec::new(), analog_overrides: Vec::new(), cut: Vec::new(), unsupported: BTreeSet::new(), rumble: None,
         };
 
         let mut skipped = Vec::new();

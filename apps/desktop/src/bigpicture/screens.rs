@@ -51,7 +51,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::News(id, index) => news_page(bp, ui, f, top, id, index),
         Page::Search => search(bp, ui, f, top),
         Page::Shots(id, i) => shots(bp, ui, f, id, i),
-        Page::Settings => super::settings::page(bp, ui, f),
+        Page::Settings | Page::ControllerLayout(_) => super::settings::page(bp, ui, f),
         Page::Friend(id) => friend_page(bp, ui, f, top, id),
         Page::Profile(id) => super::profile::profile_page(bp, ui, f, top, id),
         Page::ProfileGames(id) => super::profile::games_page(bp, ui, f, top, id),
@@ -1270,6 +1270,12 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         }
         y += 84.0 * s;
     }
+    let edit_id = Id::unique(("bp-game-controller-layout", id));
+    let (_, edit) = button(bp, ui, f, edit_id, pos2(left, y), 520.0 * s, Some(icons::SLIDERS), t!("Edit Layout"), Kind::Secondary, None);
+    if edit.activated {
+        bp.open(super::settings::layout::page_for(id), f.now);
+    }
+    y += 84.0 * s;
     let (_, hit) = button(bp, ui, f, Id::unique(("bp-game-controller-settings", id)), pos2(left, y), 520.0 * s, Some(icons::GEAR), t!("Controller settings"), Kind::Secondary, None);
     if hit.activated {
         bp.settings.open_at(super::settings::CONTROLLER);
