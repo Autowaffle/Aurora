@@ -23,10 +23,12 @@ pub(crate) mod system;
 use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
 use extensions::Action;
-use focus::{Dir, Focus, Place, Scroller, since};
+pub use focus::Dir;
+use focus::{Focus, Place, Scroller, since};
 use i18n::t;
 pub use input::ButtonHintMode;
 use input::{Device, PadEvent, Press};
+pub use input::{OverlayPad, dpad_repeat, overlay_open};
 use model::{AppId, ChatRoomId, GroupChatId, SteamId};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -686,10 +688,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         viewport.focused.unwrap_or(i.raw.focused) && viewport.minimized != Some(true)
     });
     // A game launched by Water owns Guide while the client is in the background.
-    let playing = app.state.playing.is_some();
+    let playing = app.state.playing.is_some() || app.overlay.ingame.is_some();
     let bp = &mut app.bigpicture;
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
+    let mut overlay = false;
     for event in rx.try_iter() {
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
@@ -704,9 +707,19 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
             PadEvent::Press(_) => {}
+            // In a game, this is its overlay.
+            PadEvent::GuideAlone => overlay ^= !focused,
+            PadEvent::Overlay(pad) => {
+                if let Some(game) = &mut app.overlay.ingame {
+                    game.controller(pad);
+                }
+            }
         }
     }
     bp.pad = Some(rx);
+    if overlay {
+        crate::overlay::guide_toggle(app, ctx);
+    }
     show_window
 }
 

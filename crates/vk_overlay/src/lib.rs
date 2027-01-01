@@ -22,6 +22,8 @@ mod renderer;
 mod spv;
 #[cfg(target_os = "linux")]
 mod vk_abi;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 #[cfg(target_os = "linux")]
 mod layer {
@@ -41,7 +43,7 @@ mod layer {
     #[derive(Clone, Copy)]
     enum SurfaceTarget {
         X11(u64),
-        Wayland,
+        Wayland(usize, usize),
     }
 
     struct QueueInfo {
@@ -178,6 +180,7 @@ mod layer {
         };
         if empty {
             net::shared().shutdown();
+            input::wayland_surface_destroyed(0);
         }
         if let Some(id) = id {
             unsafe { (id.destroy_instance)(instance, p_allocator) };
@@ -232,7 +235,8 @@ mod layer {
         let res = unsafe { f(instance, p_create_info, p_allocator, p_surface) };
         if res == VK_SUCCESS && !p_surface.is_null() {
             let surf = unsafe { *p_surface };
-            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert(surf, SurfaceTarget::Wayland);
+            let info = unsafe { &*p_create_info };
+            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert(surf, SurfaceTarget::Wayland(info.display as usize, info.surface as usize));
         }
         res
     }
@@ -242,7 +246,11 @@ mod layer {
         surface: VkSurfaceKHR,
         p_allocator: *const c_void,
     ) {
-        SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&surface);
+        let target = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&surface);
+        // Stop listening to the window before the game can destroy it.
+        if let Some(SurfaceTarget::Wayland(_, window)) = target {
+            input::wayland_surface_destroyed(window);
+        }
         let key = unsafe { dispatch_key(instance) };
         let f = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|d| d.destroy_surface);
         if let Some(f) = f {
@@ -584,7 +592,7 @@ mod layer {
             if let Some(&target) = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&sw.surface) {
                 input::set_surface(match target {
                     SurfaceTarget::X11(win) => SurfaceKind::X11(win),
-                    SurfaceTarget::Wayland => SurfaceKind::Wayland,
+                    SurfaceTarget::Wayland(display, surface) => SurfaceKind::Wayland(display, surface),
                 });
             }
             input::ensure_started();

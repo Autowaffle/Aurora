@@ -899,6 +899,14 @@ fn publish_layout_ui(pad: u32, menu: Option<vdf::steam_input::Menu>, commands: V
     changed
 }
 
+static GAME_INPUT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While the in-game overlay is open, the controllers Water translates do
+/// nothing in the game, as with Steam's overlay.
+pub fn hold_game_input(held: bool) {
+    GAME_INPUT_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+}
+
 static TEST_RUMBLE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LAUNCHER_SUB: OnceLock<Mutex<Option<std::sync::mpsc::Sender<LauncherPadFrame>>>> = OnceLock::new();
 static VPAD_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1261,6 +1269,8 @@ mod platform {
         engine: Engine,
         started: Instant,
         keyboard: Option<VirtualKeyboardMouse>,
+        /// The game is getting nothing from this pad.
+        muted: bool,
         /// A layout command switched rumble off.
         quiet: bool,
         /// A colour a layout command asked the controller's light for.
@@ -1278,7 +1288,7 @@ mod platform {
             });
             let mut engine = Engine::new(layout);
             engine.set_chords(chords);
-            Self { pad, revision, host, engine, started: Instant::now(), keyboard, quiet: false, light: None }
+            Self { pad, revision, host, engine, started: Instant::now(), keyboard, muted: false, quiet: false, light: None }
         }
 
         fn preferences(&self, cal: &PadCalibration) -> Preferences {
@@ -1295,6 +1305,12 @@ mod platform {
 
         fn step(&mut self, pad: &PadInput, cal: &PadCalibration) -> crate::vpad::VirtualPadState {
             let mut out = self.engine.step(pad, &self.preferences(cal), self.started.elapsed());
+            // After the overlay closes, the button that closed it has to be
+            // let go before the game hears anything.
+            self.muted = super::GAME_INPUT_HELD.load(Ordering::Relaxed) || (self.muted && pad.buttons & !super::shm::GUIDE != 0);
+            if self.muted {
+                out = vdf::steam_input::PadOutput { commands: out.commands, ..Default::default() };
+            }
             self.light = out.led.or(self.light);
             out.commands.retain(|command| {
                 let rumble = *command == vdf::steam_input::System::ToggleRumble;

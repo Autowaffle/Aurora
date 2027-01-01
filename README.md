@@ -5,6 +5,9 @@ Water is a fork of [Aurora](https://github.com/mollie2999/Aurora), based on [Ste
 Water is an unofficial Steam client for Linux, built with Rust and egui.
 Browse your library, manage downloads, launch games, and chat with friends.
 
+My main goal here is to test out features that I can push to Aurora.
+Mostly starting with Steam Input parity.
+
 ## Try it without signing in
 
 Install [Rust](https://rustup.rs/) and the [Linux build dependencies](.github/workflows/build.yml).

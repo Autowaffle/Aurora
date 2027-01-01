@@ -10,9 +10,9 @@
 //! negotiates XInput 2.1+ and captures `XI_RawMotion`, `XI_RawButtonPress`/
 //! `Release`, and `XI_RawKeyPress`/`Release` (`XIAllMasterDevices`) so a
 //! virtual overlay cursor and full keyboard input continue working even under
-//! XWayland pointer lock. Native Wayland Vulkan surfaces without X11 cannot
-//! safely verify game-surface focus from a Vulkan layer, so they wait cleanly
-//! without reading global `/dev/input/event*` devices.
+//! XWayland pointer lock. Games drawing to a native Wayland surface are
+//! handled in [`crate::wayland`]; nothing here reads global `/dev/input/event*`
+//! devices.
 
 use crate::net::shared;
 use crate::wire::{Input, MOD_ALT, MOD_CTRL, MOD_SHIFT};
@@ -22,6 +22,8 @@ use std::time::Duration;
 
 static ACTIVE_WINDOW: AtomicU64 = AtomicU64::new(0);
 static SURFACE_IS_WAYLAND: AtomicBool = AtomicBool::new(false);
+static WL_DISPLAY: AtomicUsize = AtomicUsize::new(0);
+static WL_SURFACE: AtomicUsize = AtomicUsize::new(0);
 static OUR_DISPLAY: AtomicUsize = AtomicUsize::new(0);
 static PREV_ERR_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static OUR_LAST_X11_ERR: AtomicU32 = AtomicU32::new(0);
@@ -29,7 +31,8 @@ static OUR_LAST_X11_ERR: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SurfaceKind {
     X11(u64),
-    Wayland,
+    /// The game's `wl_display` and `wl_surface`.
+    Wayland(usize, usize),
 }
 
 /// Record the game's active window/surface target.
@@ -41,7 +44,9 @@ pub fn set_surface(kind: SurfaceKind) {
                 ACTIVE_WINDOW.store(win, Ordering::Relaxed);
             }
         }
-        SurfaceKind::Wayland => {
+        SurfaceKind::Wayland(display, surface) => {
+            WL_DISPLAY.store(display, Ordering::Release);
+            WL_SURFACE.store(surface, Ordering::Release);
             SURFACE_IS_WAYLAND.store(true, Ordering::Relaxed);
             ACTIVE_WINDOW.store(0, Ordering::Relaxed);
         }
@@ -648,13 +653,13 @@ impl HotkeyLatch {
 /// so grab retries defer while input is held and close/window-change always
 /// releases every held button/key cleanly.
 #[derive(Default, Debug)]
-struct HeldInputs {
+pub(crate) struct HeldInputs {
     buttons: u8,
     keys: Vec<u32>,
 }
 
 impl HeldInputs {
-    fn record(&mut self, inp: &Input) {
+    pub(crate) fn record(&mut self, inp: &Input) {
         match *inp {
             Input::Button { button, down, .. } if button < 8 => {
                 if down {
@@ -684,7 +689,7 @@ impl HeldInputs {
         !self.keys.is_empty()
     }
 
-    fn release_all(&mut self, x: f32, y: f32) -> Vec<Input> {
+    pub(crate) fn release_all(&mut self, x: f32, y: f32) -> Vec<Input> {
         let mut out = Vec::new();
         for btn in 0u8..8 {
             if self.buttons & (1u8 << btn) != 0 {
@@ -771,7 +776,7 @@ pub fn vk_to_keysym(vk: u32) -> Option<u64> {
     }
 }
 
-fn push_event(events: &mut Vec<Input>, held: &mut HeldInputs, e: Input) {
+pub(crate) fn push_event(events: &mut Vec<Input>, held: &mut HeldInputs, e: Input) {
     held.record(&e);
     if let (Input::Move { .. }, Some(Input::Move { .. })) = (&e, events.last()) {
         events.pop();
@@ -997,36 +1002,44 @@ unsafe fn handle_xkey_event(
     }
 }
 
-/// Wait cleanly when the game presents to a native Wayland Vulkan surface (or
-/// when no X11/XWayland display exists). A Vulkan layer cannot verify Wayland
-/// surface focus without owning the compositor seat, so we intentionally avoid
-/// reading global `/dev/input/event*` devices (which would leak input from
-/// other apps or lock screens) and wait until Water closes the overlay or an
-/// X11 surface becomes active.
-fn wait_native_wayland(logged_once: &mut bool) {
-    if !*logged_once {
-        eprintln!(
-            "[water-vk-overlay] surface=wayland (X11 input capture unavailable; native Wayland Vulkan surfaces skip global evdev capture for focus safety — unset PROTON_ENABLE_WAYLAND for full overlay input)"
-        );
-        *logged_once = true;
+/// The connection and surface of a native Wayland game, while that's what it
+/// draws to.
+fn wayland_surface() -> Option<(usize, usize)> {
+    if !SURFACE_IS_WAYLAND.load(Ordering::Relaxed) || ACTIVE_WINDOW.load(Ordering::Relaxed) != 0 {
+        return None;
     }
-    while !shared().is_shutdown() {
-        if !SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) != 0 {
-            break;
-        }
+    let target = (WL_DISPLAY.load(Ordering::Acquire), WL_SURFACE.load(Ordering::Acquire));
+    (target.0 != 0 && target.1 != 0).then_some(target)
+}
+
+/// A native Wayland game: see [`crate::wayland`].
+fn run_native_wayland() {
+    while !shared().is_shutdown() && SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) == 0 {
+        crate::wayland::run(wayland_surface);
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
+/// The game is about to destroy a Wayland surface (all of them for 0).
+pub fn wayland_surface_destroyed(surface: usize) {
+    if surface == 0 || WL_SURFACE.load(Ordering::Acquire) == surface {
+        WL_SURFACE.store(0, Ordering::Release);
+    }
+    crate::wayland::surface_destroyed(surface);
+}
+
 fn input_loop() {
-    let mut wayland_logged = false;
     let x11_opt = unsafe { X11::load() };
     let dpy = x11_opt
         .as_ref()
         .map(|x| unsafe { (x.XOpenDisplay)(std::ptr::null()) })
         .unwrap_or(std::ptr::null_mut());
     if dpy.is_null() {
-        wait_native_wayland(&mut wayland_logged);
+        // No X server at all: only a Wayland game can run.
+        while !shared().is_shutdown() {
+            run_native_wayland();
+            std::thread::sleep(Duration::from_millis(50));
+        }
         return;
     }
     let x11 = x11_opt.unwrap();
@@ -1071,10 +1084,9 @@ fn input_loop() {
         // Select backend from the live surface even while closed so native
         // Wayland games never stay stuck in X11 hotkey polling.
         if SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) == 0 {
-            wait_native_wayland(&mut wayland_logged);
+            run_native_wayland();
             continue;
         }
-        wayland_logged = false;
 
         // While closed, poll XQueryKeymap at ~60Hz for the overlay & screenshot hotkeys.
         while !shared().is_open() && !shared().is_shutdown() {
@@ -1107,7 +1119,7 @@ fn input_loop() {
         let is_wayland = SURFACE_IS_WAYLAND.load(Ordering::Relaxed);
         let mut win = ACTIVE_WINDOW.load(Ordering::Relaxed) as Window;
         if is_wayland && win == 0 {
-            wait_native_wayland(&mut wayland_logged);
+            run_native_wayland();
             continue;
         }
 
